@@ -1,4 +1,8 @@
-# Running a waddler hub
+# Running a waddler hub (experimental)
+
+Most reports do not need a hub: see "Several branches, one report" in the README.
+Clients on other machines cannot reach a hub without a TLS proxy, which waddler is
+not tested with.
 
 A hub is a persistent DuckDB file served over DuckDB's native Quack protocol.
 Branch pipelines push results to it with a `quack` output.
@@ -27,7 +31,7 @@ waddler run quack_client.yml
 ```yaml
 output:
   type: quack
-  url: quack:hub.example.com:9494
+  url: quack:localhost:9494
   table: donor_report
   mode: append           # accumulate across branches
   token: ${WADDLER_QUACK_TOKEN}

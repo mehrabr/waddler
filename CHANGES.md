@@ -141,31 +141,36 @@ Some of these pipelines ran before but lost rows without saying so.
 8. **`data[1].csv` now reads the file with that name**, not `data1.csv`. The same
    goes for `*` and `?`.
 9. **Postgres composite columns now arrive as `STRUCT`**, not as text.
-10. **`waddler hub` refuses to start when its port is in use.** Before, two hubs
+10. **CSV and JSON column types now come from the whole file.** Before, only the
+    first 20480 rows counted, and later values that did not fit were changed
+    without an error: 1.5 became 2 in a column of whole numbers. One late word in
+    a column of numbers now makes the column text. Before, the run failed. Large
+    files take longer: about 3 seconds instead of 1.5 for 3 million CSV rows.
+11. **`waddler hub` refuses to start when its port is in use.** Before, two hubs
     could share a port, and clients got authentication errors.
 
 ## Fixes
 
-11. **Postgres passwords no longer appear in errors.** A `postgresql://` password
+12. **Postgres passwords no longer appear in errors.** A `postgresql://` password
     with `@` or `/` must be percent-encoded, and the error now says so.
-12. **Several clients can append to a new hub table at once.** Before, some
+13. **Several clients can append to a new hub table at once.** Before, some
     failed with a write conflict.
-13. **An append to a hub adds all of its rows or none.** Before, stopping the hub
+14. **An append to a hub adds all of its rows or none.** Before, stopping the hub
     or the client halfway left part of the batch in the table, and a reply lost
     by the network could add some rows twice. The README lists what remains.
-14. **A transform may end with a semicolon or a comment.** Two statements still
+15. **A transform may end with a semicolon or a comment.** Two statements still
     fail.
-15. **`validate` rejects an unsupported Parquet compression.** Before, only the
+16. **`validate` rejects an unsupported Parquet compression.** Before, only the
     run failed, after the transform.
-16. **The "DuckDB is too old" message names the current driver.**
+17. **The "DuckDB is too old" message names the current driver.**
 
 ## Removed
 
-17. **The old relay code and its two examples.** The command went earlier, but
+18. **The old relay code and its two examples.** The command went earlier, but
     `internal/relay` and `examples/relay_*.yml` were still in the repo. Use
     `waddler hub`.
 
 ## Development
 
-18. Every pull request now runs all tests. `AGENTS.md` lists the commands and
+19. Every pull request now runs all tests. `AGENTS.md` lists the commands and
     what the tests cover.

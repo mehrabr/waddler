@@ -259,6 +259,55 @@ func TestFile_Directory(t *testing.T) {
 	}
 }
 
+// DuckDB chooses column types from the first 20480 rows, and changed later values
+// that did not fit, without an error.
+func TestFile_LateValuesAreKept(t *testing.T) {
+	const early = 30_000
+	for name, tc := range map[string]struct{ kind, early, late, want string }{
+		"csv decimal":       {"csv", "1\n", "1.5\n", "1.5"},
+		"csv time of day":   {"csv", "2024-01-01\n", "2024-01-02 10:30:00\n", "2024-01-02 10:30:00"},
+		"csv time zone":     {"csv", "2024-01-01 10:00:00\n", "2024-01-01 10:00:00+05\n", "2024-01-01 10:00:00+05"},
+		"csv short time":    {"csv", "\"\"\n", "2024-01-02 1:3:5+05\n", "2024-01-02 1:3:5+05"},
+		"csv endless date":  {"csv", "2024-01-01\n", "infinity\n", "infinity"},
+		"csv evening":       {"csv", "01/02/2024 10:30:00 AM\n", "01/02/2024 10:30:00 PM\n", "2024-01-02 22:30:00"},
+		"csv leading zero":  {"csv", "1\n", "007\n", "007"},
+		"csv text":          {"csv", "1\n", "n/a\n", "n/a"},
+		"json decimal":      {"json", `{"v":1}` + "\n", `{"v":1.5}`, "1.5"},
+		"json not a truth":  {"json", `{"v":true}` + "\n", `{"v":2}`, "2"},
+		"json nested value": {"json", `{"v":{"n":1}}` + "\n", `{"v":{"n":1.5}}`, "{'n': 1.5}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			header := ""
+			if tc.kind == "csv" {
+				header = "v\n"
+			}
+			got, err := readFile(t, tc.kind, "in."+tc.kind, header+strings.Repeat(tc.early, early)+tc.late, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != tc.want {
+				t.Errorf("%d values, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, tc.want)
+			}
+		})
+	}
+}
+
+// The header is found in the start of the file, whatever comes later.
+func TestFile_LateValuesDoNotMoveTheHeader(t *testing.T) {
+	for content, want := range map[string]string{
+		"note,2020\n" + strings.Repeat(",5\n", 30_000) + "bob,7\n": "note,2020: ",
+		strings.Repeat("1,x\n", 30_000) + "007,x\n":                "column0,column1: 1,x / 1,x",
+	} {
+		got, err := readFile(t, "csv", "in.csv", content, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(got, want) {
+			t.Errorf("got %.40q, want it to start with %q", got, want)
+		}
+	}
+}
+
 // Each name is also a DuckDB pattern that matches the decoy next to it.
 func TestFile_NameIsNotAPattern(t *testing.T) {
 	db, err := sql.Open("duckdb", "")

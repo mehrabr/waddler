@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,11 @@ func Register(eng *engine.Engine, s config.Source) error {
 	}
 }
 
+// wholeFile makes DuckDB choose column types from all rows. By default it reads
+// the first 20480, and then changes later values that do not fit, without an
+// error: 1.5 becomes 2 among whole numbers, and a date loses its time.
+const wholeFile = ", sample_size = -1"
+
 func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	info, err := os.Stat(s.Path)
 	if os.IsNotExist(err) {
@@ -60,6 +66,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 		args, err = checkCSV(eng, s.Path, path, s.Options)
 	case s.Type == "json":
 		err = checkJSON(s.Path)
+		args += wholeFile
 	}
 	if err != nil {
 		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
@@ -172,7 +179,70 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	if _, err := eng.ScalarInt64("SELECT count(*) FROM read_csv_auto(" + args + ")"); err != nil {
 		return "", csvError(err)
 	}
-	return args, nil
+	columnTypes, err := csvTypes(eng, fixed, args, detected == "")
+	if err != nil {
+		return "", csvError(err)
+	}
+	return columnTypes, nil
+}
+
+// csvTypes adds the column types to args, chosen from the whole file. They are
+// chosen once and fixed: DuckDB would detect them again each time the file is
+// used, and that is slow. The delimiter and header stay as DuckDB finds them in
+// the start of the file, because that is how the rows were checked.
+func csvTypes(eng *engine.Engine, fixed, args string, findDelim bool) (string, error) {
+	var delim, header, columns, formats string
+	if err := eng.QueryRow("SELECT Delimiter, HasHeader::VARCHAR FROM sniff_csv("+args+")", &delim, &header); err != nil {
+		return "", err
+	}
+	if findDelim {
+		args = fixed + ", delim = " + sqlutil.QuoteLiteral(delim)
+	}
+	header = ", header = " + header
+	// Fixing the header changes the types that DuckDB finds, so that is done only
+	// if the whole file would move it.
+	// The usual date format is left out: with it, DuckDB reads infinity as 1900-01-01.
+	const settings = `SELECT ', header = ' || HasHeader, to_json(Columns)::VARCHAR,
+		coalesce(format(', dateformat = ''{}''', replace(nullif(DateFormat, '%Y-%m-%d'), '''', '''''')), '') ||
+		coalesce(format(', timestampformat = ''{}''', replace(TimestampFormat, '''', '''''')), '')
+		FROM sniff_csv(`
+	var moved string
+	err := eng.QueryRow(settings+args+", sample_size = -1)", &moved, &columns, &formats)
+	args += header
+	if err == nil && moved != header {
+		err = eng.QueryRow(settings+args+", sample_size = -1)", &moved, &columns, &formats)
+	}
+	if err != nil {
+		return "", err
+	}
+	var found []struct{ Name, Type string }
+	if err := json.Unmarshal([]byte(columns), &found); err != nil {
+		return "", err
+	}
+	withTypes := func() string {
+		types := make([]string, len(found))
+		for i, c := range found {
+			types[i] = sqlutil.QuoteLiteral(c.Type)
+		}
+		return args + ", types = [" + strings.Join(types, ", ") + "]"
+	}
+	// DuckDB can choose TIMESTAMP although a late value has a time zone, and drop the zone.
+	for i, c := range found {
+		if c.Type != "TIMESTAMP" {
+			continue
+		}
+		found[i].Type = "VARCHAR"
+		zones, err := eng.ScalarInt64(fmt.Sprintf(`SELECT count(*) FROM read_csv_auto(%[1]s)
+			WHERE regexp_matches(%[2]s, ':\d\d?(\.\d+)?\s*([+-]\d\d?(:?\d\d)*|[A-Za-z][A-Za-z/_]*)\s*$')
+			AND NOT regexp_matches(%[2]s, '(?i)[ap]\.?m\.?\s*$')`, withTypes(), sqlutil.QuoteIdent(c.Name)))
+		if err != nil {
+			return "", err
+		}
+		if zones == 0 {
+			found[i].Type = c.Type
+		}
+	}
+	return withTypes() + formats, nil
 }
 
 // csvError swaps DuckDB's list of settings, which a pipeline cannot use, for those it can.
