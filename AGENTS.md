@@ -1,0 +1,57 @@
+# Working on waddler
+
+waddler is a Go CLI that runs DuckDB pipelines described in YAML. Keep it small
+enough to understand. `README.md` covers the pipeline format.
+
+## Commands
+
+You need the Go version in `go.mod` and a C compiler. Run from the repo root:
+
+```bash
+CGO_ENABLED=1 go build -o waddler ./cmd/waddler
+go vet ./...
+gofmt -l .    # should print nothing
+CGO_ENABLED=1 go test -count=1 ./...
+(cd examples && ../waddler run donor_report.yml)    # writes examples/output/
+```
+
+A plain `go test` skips tests whose tools are missing. To run them all, as the
+pull request check does, install the Postgres client and server programs
+(`psql`, `initdb`, `pg_ctl`), start a Postgres you can create schemas in, and
+allow network access for DuckDB's quack extension:
+
+```bash
+export WADDLER_TEST_POSTGRES_DSN="host=localhost port=5432 user=postgres dbname=postgres"
+export WADDLER_TEST_REQUIRE_QUACK=1
+CGO_ENABLED=1 go test -count=1 -v ./... 2>&1 | tee /tmp/waddler-test.log
+grep -e '^FAIL' -e '--- SKIP' /tmp/waddler-test.log    # should print nothing
+```
+
+## Merging
+
+`.github/workflows/test.yml` builds, vets and runs every test on each pull
+request and each push to `main`. A skipped test fails it. Merging releases
+nothing: there are no tags, prebuilt binaries or deploys.
+
+## Rules
+
+- Never print a password, token or DSN, in errors or in logs. DuckDB errors can
+  contain them. Tokens in YAML must be `${VAR}` references.
+- Quote every name and value that goes into SQL with `internal/sqlutil`.
+- The transform runs once, into a temp table. The row count, checks and output
+  read that table.
+- Tests compare the values that come out, not only row counts or that a file
+  exists. A bug fix comes with a test that fails without it.
+- Put no real credentials in code, fixtures or logs.
+
+## Verification map
+
+| Surface | What the tests check | Can an agent check it alone? |
+|---|---|---|
+| CSV, JSON and Parquet files | Every value, read back without waddler | Yes |
+| Postgres source | Values, enums, schemas, connection forms, and that errors hide the password | Yes, with a local Postgres |
+| Quack source and output | Replace, append, wrong token, eight appends at once | Yes, with network access |
+| `waddler hub` | Data and token survive a restart, clean stop, token file mode | Yes, with network access |
+| `run`, `validate`, `sources` | Exit codes, messages, no output after a failure | Yes |
+| `serve` | Rejects a missing or invalid schedule. No test waits for a scheduled run | Yes, by running it with `* * * * *` |
+| MotherDuck source and output | Output config only. No test connects | No, needs a real token |

@@ -1,0 +1,54 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # adds pipefail, so a failing test is not hidden by tee
+
+jobs:
+  test:
+    # This image includes gcc, psql, initdb and pg_ctl, which the tests need.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust # throwaway server, no password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -h 127.0.0.1"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      CGO_ENABLED: "1"
+      WADDLER_TEST_POSTGRES_DSN: host=localhost port=5432 user=postgres dbname=postgres
+      WADDLER_TEST_REQUIRE_QUACK: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Fail if a test was skipped
+        run: |
+          if grep -e '--- SKIP' "$RUNNER_TEMP/test.log"; then
+            echo "::error::Every test must run here. The skipped tests are listed above."
+            exit 1
+          fi
