@@ -113,7 +113,7 @@ relay that was removed during the cleanup.
   logs; URLs and identifiers go through the same quoting helpers as the rest of
   the tool.
 
-This is the foundation for the next milestone — see `docs/ROADMAP.md`.
+Phase 4 removed all of this.
 
 ---
 
@@ -168,9 +168,24 @@ Some of these pipelines ran before but lost rows without saying so.
 
 18. **The old relay code and its two examples.** The command went earlier, but
     `internal/relay` and `examples/relay_*.yml` were still in the repo. Use
-    `waddler hub`.
+    `waddler hub` (removed in phase 4).
 
 ## Development
 
 19. Every pull request now runs all tests. `AGENTS.md` lists the commands and
     what the tests cover.
+
+---
+
+# Phase 4 — no hub
+
+- **`waddler hub` and the `quack` source and output are gone.** A pipeline that
+  uses `type: quack` now fails with "unknown type" or "not supported". Nobody
+  used them, and clients on other machines could not connect without extra setup. To combine reports from several
+  branches, let each one write a Parquet file to a shared folder. See "Several
+  branches, one report" in the README.
+- A hub's database is a normal DuckDB file, so the `duckdb` command can still
+  open it.
+- **The roadmap is gone**, because it was a plan to extend the hub.
+- MotherDuck appends no longer retry when several clients create the same table
+  at once. That was added for the hub.

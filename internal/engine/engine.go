@@ -3,8 +3,6 @@ package engine
 import (
 	"database/sql"
 	"fmt"
-	"strconv"
-	"strings"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 
@@ -15,15 +13,8 @@ import (
 type Engine struct{ db *sql.DB }
 
 // New opens an in-memory DuckDB instance.
-func New() (*Engine, error) { return open("") }
-
-// NewWithFile opens a file-backed DuckDB instead of in-memory. The database
-// persists after the run, so you can inspect it with the DuckDB CLI if
-// something goes wrong.
-func NewWithFile(path string) (*Engine, error) { return open(path) }
-
-func open(dsn string) (*Engine, error) {
-	db, err := sql.Open("duckdb", dsn)
+func New() (*Engine, error) {
+	db, err := sql.Open("duckdb", "")
 	if err != nil {
 		return nil, fmt.Errorf("engine: open duckdb: %w", err)
 	}
@@ -92,54 +83,9 @@ func (e *Engine) ScalarString(query string) (string, error) {
 }
 
 // QueryRow runs a query expected to return exactly one row and scans its
-// columns into dest. Used for admin calls such as quack_serve, which returns
-// (listen_uri, url, auth_token).
+// columns into dest.
 func (e *Engine) QueryRow(query string, dest ...any) error {
 	return e.db.QueryRow(query).Scan(dest...)
-}
-
-// RequireDuckDB returns an error if the embedded DuckDB engine is older than
-// the given version. Features like Quack need >= v1.5.3; calling this up front
-// turns an obscure runtime failure into a clear, actionable message.
-func (e *Engine) RequireDuckDB(major, minor, patch int) error {
-	raw, err := e.ScalarString("SELECT version()")
-	if err != nil {
-		return fmt.Errorf("could not read DuckDB version: %w", err)
-	}
-	maj, min, pat, err := parseDuckDBVersion(raw)
-	if err != nil {
-		return fmt.Errorf("could not parse DuckDB version %q: %w", raw, err)
-	}
-	if maj < major || (maj == major && (min < minor || (min == minor && pat < patch))) {
-		return fmt.Errorf(
-			"DuckDB %s is too old; this feature needs >= v%d.%d.%d. Rebuild against a newer "+
-				"driver: go get github.com/duckdb/duckdb-go/v2@latest && go mod tidy",
-			raw, major, minor, patch,
-		)
-	}
-	return nil
-}
-
-func parseDuckDBVersion(s string) (maj, min, pat int, err error) {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "v")
-	if i := strings.IndexAny(s, "-+ "); i >= 0 {
-		s = s[:i]
-	}
-	parts := strings.Split(s, ".")
-	if len(parts) < 3 {
-		return 0, 0, 0, fmt.Errorf("expected major.minor.patch")
-	}
-	if maj, err = strconv.Atoi(parts[0]); err != nil {
-		return 0, 0, 0, err
-	}
-	if min, err = strconv.Atoi(parts[1]); err != nil {
-		return 0, 0, 0, err
-	}
-	if pat, err = strconv.Atoi(parts[2]); err != nil {
-		return 0, 0, 0, err
-	}
-	return maj, min, pat, nil
 }
 
 // ExportParquet writes selectSQL to a Parquet file. The path is quoted as a

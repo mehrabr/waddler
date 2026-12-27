@@ -373,8 +373,8 @@ func TestSources_ListsTypes(t *testing.T) {
 		}
 	}
 	want := map[string][]string{
-		"Sources": {"csv", "json", "parquet", "postgres", "motherduck", "quack"},
-		"Outputs": {"parquet", "csv", "motherduck", "quack"},
+		"Sources": {"csv", "json", "parquet", "postgres", "motherduck"},
+		"Outputs": {"parquet", "csv", "motherduck"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("listed types = %v, want %v\nstdout:\n%s", got, want, r.stdout)

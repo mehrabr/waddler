@@ -93,7 +93,6 @@ A pipeline file has up to six top-level keys:
 | `parquet` | `path` | local Parquet |
 | `postgres` | `dsn`, `table` | `dsn` may use `${VAR}`; optional `options.schema` (default `public`) |
 | `motherduck` | `table` | `MOTHERDUCK_TOKEN` env or `token: ${VAR}`; optional `database` (default `my_db`) |
-| `quack` | `url`, `table` | reads a table from a `waddler hub`; `WADDLER_QUACK_TOKEN` env or `token: ${VAR}` |
 
 #### CSV files
 
@@ -148,7 +147,6 @@ sources do not accept `options`. Column types come from the whole file.
 | `parquet` | `path` | optional `compression`: snappy (default), zstd, gzip, lz4, uncompressed |
 | `csv` | `path` | header row included |
 | `motherduck` | `table` | `mode`: `replace` (default) or `append`; optional `database` |
-| `quack` | `url`, `table` | pushes to a `waddler hub`; `mode`: `replace` (default) or `append`; `WADDLER_QUACK_TOKEN` env or `token: ${VAR}` |
 
 ### Validation
 
@@ -231,58 +229,3 @@ SELECT * FROM read_parquet('/shared/donor_report/*.parquet', union_by_name = tru
 There is no server, token or open port. Each run replaces the branch's own file,
 so running it twice does not add rows twice. To keep older reports, change the
 file name for each period.
-
-## Quack hub: push results to a shared DuckDB (experimental)
-
-Use this only if several clients must write to one live DuckDB. For most reports,
-the shared folder above is simpler. It is experimental: the Quack protocol can
-still change, and the hub speaks plain HTTP while Quack uses HTTPS for every
-address except `localhost`. So clients on other machines cannot reach it without
-a TLS proxy, and waddler is not tested with one.
-
-A `waddler hub` serves a persistent DuckDB file over DuckDB's native **Quack**
-protocol. Branch pipelines push their results to it with a `quack` output —
-useful for "many small pipelines → one shared warehouse" without standing up a
-database server. (Quack needs DuckDB ≥ 1.5.3, which the bundled engine provides.)
-
-Start a hub:
-
-```bash
-waddler hub --listen 0.0.0.0:9494 --token-file hub.token
-# prints the listen URI; writes an auth token to hub.token on first start
-```
-
-Point a pipeline at it:
-
-```yaml
-output:
-  type: quack
-  url: quack:localhost:9494
-  table: donor_report
-  mode: replace            # or append
-  token: ${WADDLER_QUACK_TOKEN}
-```
-
-```bash
-export WADDLER_QUACK_TOKEN="$(cat hub.token)"
-waddler run examples/quack_client.yml
-```
-
-You can also read from a hub by using `type: quack` as a source (same `url` /
-`table` / token). See `examples/quack_client.yml` and `examples/quack_hub.md`.
-
-- The hub refuses to start when its port is already in use.
-- Several clients can append to a new table at once.
-- An append adds all of its rows or none, also if the hub or the client stops
-  halfway. If the error says that the hub did not confirm the batch, check the
-  table before you run the pipeline again.
-- If a client is killed during an append or a replace, restart the hub when you
-  can. Until then it keeps the unfinished rows in memory and cannot tidy up its
-  database file, and after a killed replace that table cannot be replaced again.
-- If the network loses a reply during an append, the run can fail. Run it again
-  only if the error says that no rows were added. Otherwise check the table first.
-- Rows can still be added twice without an error in two cases: a `replace` that
-  loses a reply, and an append while the hub hangs for more than 30 seconds.
-
-The transport, authentication, and wire protocol are all DuckDB's Quack — there
-is no bespoke relay server to run or secure.
