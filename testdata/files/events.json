@@ -1,0 +1,8 @@
+[
+  {"id": 1, "name": "Khan, Amina", "note": "said \"hello\", then left", "amount": 1234.5, "active": true},
+  {"id": 2, "name": "Zo\u00eb M\u00fcller", "note": "line one\nline two\n\nline four", "amount": -0.25, "active": false},
+  {"id": 3, "name": "山田太郎", "note": "🦆 naïve café", "amount": 0.0, "active": true},
+  {"id": 4, "name": null, "note": null, "amount": null, "active": null},
+  {"id": 5, "name": "O'Brien", "note": "", "amount": 99.99, "active": false},
+  {"id": 6, "name": "missing keys"}
+]
