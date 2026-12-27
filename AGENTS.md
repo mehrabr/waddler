@@ -53,7 +53,7 @@ nothing: there are no tags, prebuilt binaries or deploys.
 | Transform | A semicolon or comment at the end, and that two statements fail | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
 | Quack source and output | Replace, append, wrong token, eight appends at once to an existing or a new table | Yes, with network access |
-| `waddler hub` | Data and token survive a restart, clean stop, token file mode, port in use. No test stops it during an append | Yes, with network access |
+| `waddler hub` | Data and token survive a restart, clean stop, token file mode, port in use. Appends cut short by the hub or the client stopping | Yes, with network access |
 | `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names | Yes |
 | `serve` | Rejects a missing or invalid schedule. No test waits for a scheduled run | Yes, by running it with `* * * * *` |
 | MotherDuck source and output | Output config only. No test connects | No, needs a real token |

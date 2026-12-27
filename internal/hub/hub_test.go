@@ -522,6 +522,86 @@ func TestHub_DataSurvivesRestart(t *testing.T) {
 	second.expectRows(t, "kept", adaRow, zoeRow, `{"id":3,"name":"Lin","amount":5.25}`)
 }
 
+// An append that is cut short must add all of its rows or none, whichever side
+// stops. It is stopped at several moments, because machines differ in speed.
+func TestHub_AppendIsAllOrNothing(t *testing.T) {
+	const batch = 2_000_000
+	for _, stops := range []string{"hub", "client"} {
+		t.Run(stops, func(t *testing.T) {
+			dir, port := t.TempDir(), freePort(t)
+			h := startHub(t, dir, port)
+			h.mustPush(t, "numbers", "replace", "id\n-1\n")
+			input := filepath.Join(dir, "input.csv")
+			writeFile(t, input, "id\n0\n", 0o600)
+			pipeline := filepath.Join(dir, "big.yml")
+			writeFile(t, pipeline, fmt.Sprintf(`name: hub-test-big
+sources:
+  - {name: input, type: csv, path: %q}
+transform: SELECT range AS id FROM range(%d)
+output: {type: quack, url: "quack:localhost:%d", table: numbers, mode: append}
+`, input, batch, port), 0o600)
+
+			rows, cut := 1, 0
+			for _, delay := range []time.Duration{50, 200, 350, 500, 700, 1000, 1500} {
+				client := exec.Command(waddlerBin, "run", pipeline)
+				client.Env = append(os.Environ(), "WADDLER_QUACK_TOKEN="+h.token)
+				if err := client.Start(); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(delay * time.Millisecond)
+				if stops == "hub" {
+					h.stop(t)
+				} else {
+					_ = client.Process.Kill() // it may have finished
+				}
+				err := client.Wait()
+				if stops == "hub" {
+					h = startHub(t, dir, port)
+				}
+				if err != nil {
+					cut++
+				}
+				got := h.count(t, "numbers")
+				if got != rows && got != rows+batch || err == nil && got != rows+batch {
+					t.Fatalf("stopped after %dms (client: %v): %d rows, want %d or %d", delay, err, got, rows, rows+batch)
+				}
+				rows = got
+			}
+			if cut == 0 {
+				t.Error("no append was cut short, so this proved nothing: make the batch larger")
+			}
+			// What a cut append leaves behind must not block the next one.
+			h.mustPush(t, "numbers", "append", "id\n-2\n")
+			if got := h.count(t, "numbers"); got != rows+1 {
+				t.Errorf("%d rows after one more append, want %d", got, rows+1)
+			}
+		})
+	}
+}
+
+func (h *hubProc) count(t *testing.T, table string) int {
+	t.Helper()
+	output := filepath.Join(t.TempDir(), "count.csv")
+	out, err := runPipeline(t.TempDir(), h.token, fmt.Sprintf(`name: hub-test-count
+sources:
+  - {name: remote, type: quack, url: "quack:localhost:%d", table: %s}
+transform: SELECT count(*) AS n FROM remote
+output: {type: csv, path: %q}
+`, h.port, table, output))
+	if err != nil {
+		t.Fatalf("count %s: %v\n%s", table, err, out)
+	}
+	b, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if _, err := fmt.Sscanf(string(b), "n\n%d", &n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func TestHub_EmptyTokenFileBecomesPrivate(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hub.token")

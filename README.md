@@ -243,8 +243,13 @@ You can also read from a hub by using `type: quack` as a source (same `url` /
 
 - The hub refuses to start when its port is already in use.
 - Several clients can append to a new table at once.
-- Stopping the hub during an append can leave part of the batch in the table.
-  Check the table before you run the pipeline again, or rows can be added twice.
+- An append adds all of its rows or none, also if the hub or the client stops
+  halfway. If the error says that the hub did not confirm the batch, check the
+  table before you run the pipeline again.
+- If a client is killed during an append or a replace, restart the hub when you
+  can. Until then it keeps the unfinished rows in memory and cannot tidy up its
+  database file, and after a killed replace that table cannot be replaced again.
+- If the network loses a reply during an append, Quack can send some rows twice.
 
 The transport, authentication, and wire protocol are all DuckDB's Quack — there
 is no bespoke relay server to run or secure.
