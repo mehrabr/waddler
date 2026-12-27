@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/mehrabr/waddler/internal/config"
@@ -304,5 +305,31 @@ output:
 `)
 	if _, err := config.Load(path); err != nil {
 		t.Fatalf("expected valid quack source, got: %v", err)
+	}
+}
+
+func TestLoad_ParquetCompression(t *testing.T) {
+	for compression, valid := range map[string]bool{
+		`""`: true, "snappy": true, "zstd": true, "gzip": true, "lz4": true, "uncompressed": true,
+		"brotli": false, "zstandard": false, "ZSTD": false,
+	} {
+		path := writeTmp(t, `
+name: compression
+sources:
+  - name: s1
+    type: csv
+    path: x.csv
+transform: SELECT * FROM s1
+output:
+  type: parquet
+  path: out.parquet
+  compression: `+compression+"\n")
+		_, err := config.Load(path)
+		if valid && err != nil {
+			t.Errorf("compression %s: %v", compression, err)
+		}
+		if !valid && (err == nil || !strings.Contains(err.Error(), `unsupported parquet compression "`+compression+`"`)) {
+			t.Errorf("compression %s: error = %v, want one that names it", compression, err)
+		}
 	}
 }

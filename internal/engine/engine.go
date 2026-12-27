@@ -8,6 +8,7 @@ import (
 
 	_ "github.com/duckdb/duckdb-go/v2"
 
+	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/sqlutil"
 )
 
@@ -53,11 +54,12 @@ func (e *Engine) CreateView(name, selectSQL string) error {
 
 // Materialize runs selectSQL once and stores the result in a temporary table,
 // so the transform executes a single time regardless of how many validation
-// rules run or what the output is.
+// rules run or what the output is. A semicolon or a comment may end selectSQL.
 func (e *Engine) Materialize(name, selectSQL string) error {
+	// The newline keeps a comment on the last line from hiding the bracket.
 	return e.Exec(fmt.Sprintf(
-		"CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM (%s) AS _waddler_src",
-		sqlutil.QuoteIdent(name), selectSQL,
+		"CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM (%s\n) AS _waddler_src",
+		sqlutil.QuoteIdent(name), trimSemicolon(selectSQL),
 	))
 }
 
@@ -111,7 +113,7 @@ func (e *Engine) RequireDuckDB(major, minor, patch int) error {
 	if maj < major || (maj == major && (min < minor || (min == minor && pat < patch))) {
 		return fmt.Errorf(
 			"DuckDB %s is too old; this feature needs >= v%d.%d.%d. Rebuild against a newer "+
-				"go-duckdb: go get github.com/marcboeker/go-duckdb/v2@latest && go mod tidy",
+				"driver: go get github.com/duckdb/duckdb-go/v2@latest && go mod tidy",
 			raw, major, minor, patch,
 		)
 	}
@@ -140,19 +142,15 @@ func parseDuckDBVersion(s string) (maj, min, pat int, err error) {
 	return maj, min, pat, nil
 }
 
-var validParquetCompression = map[string]bool{
-	"snappy": true, "zstd": true, "gzip": true, "lz4": true, "uncompressed": true,
-}
-
 // ExportParquet writes selectSQL to a Parquet file. The path is quoted as a
 // literal (so quotes/spaces are safe) and compression is checked against an
 // allowlist so it cannot be used to inject SQL.
 func (e *Engine) ExportParquet(selectSQL, outputPath, compression string) error {
+	if err := config.CheckCompression(compression); err != nil {
+		return err
+	}
 	if compression == "" {
 		compression = "snappy"
-	}
-	if !validParquetCompression[compression] {
-		return fmt.Errorf("unsupported parquet compression %q (valid: snappy, zstd, gzip, lz4, uncompressed)", compression)
 	}
 	return e.Exec(fmt.Sprintf(
 		"COPY (%s) TO %s (FORMAT PARQUET, COMPRESSION %s)",

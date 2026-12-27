@@ -35,7 +35,7 @@ waddler run donor_report.yml
 
 ## Install
 
-Requires Go 1.22+ and a C compiler (DuckDB is embedded via cgo).
+Requires Go 1.25+ and a C compiler (DuckDB is embedded via cgo).
 
 ```bash
 git clone https://github.com/mehrabr/waddler.git
@@ -58,7 +58,7 @@ waddler run donor_report.yml
 Inspect the result with the DuckDB CLI:
 
 ```bash
-duckdb -c "SELECT * FROM 'examples/output/donor_report.parquet'"
+duckdb -c "SELECT * FROM 'output/donor_report.parquet'"
 ```
 
 ## Commands
@@ -77,7 +77,8 @@ A pipeline file has up to six top-level keys:
 - **`name`** (required) — pipeline name, shown in logs and output.
 - **`sources`** (required) — one or more inputs. Each becomes a view named after
   its `name`, which your transform queries directly.
-- **`transform`** (required) — a single SQL `SELECT` over the source views.
+- **`transform`** (required) — a single SQL `SELECT` over the source views. It
+  may end with a semicolon or a comment.
 - **`validate`** (optional) — data-quality rules run before the output is
   written. If any fail, nothing is written.
 - **`output`** (required) — where the result goes.
@@ -87,12 +88,56 @@ A pipeline file has up to six top-level keys:
 
 | type | required fields | notes |
 |------|-----------------|-------|
-| `csv` | `path` | local CSV |
+| `csv` | `path` | local CSV; optional `options`: `skip`, `comment`, `delim` (see below) |
 | `json` | `path` | local JSON |
 | `parquet` | `path` | local Parquet |
 | `postgres` | `dsn`, `table` | `dsn` may use `${VAR}`; optional `options.schema` (default `public`) |
 | `motherduck` | `table` | `MOTHERDUCK_TOKEN` env or `token: ${VAR}`; optional `database` (default `my_db`) |
 | `quack` | `url`, `table` | reads a table from a `waddler hub`; `WADDLER_QUACK_TOKEN` env or `token: ${VAR}` |
+
+#### CSV files
+
+Each source reads one file. Patterns such as `data/*.csv` and directories are
+not supported.
+
+Every row must have the same number of columns. A file with uneven rows, title
+lines or comment lines fails. Describe such a file with `options`:
+
+```yaml
+sources:
+  - name: donations
+    type: csv
+    path: data/export.csv
+    options:
+      skip: 2          # lines above the header
+      comment: "#"     # one character
+      delim: "\t"      # one character or \t
+```
+
+- `skip` is the number of lines above the header.
+- `comment` also cuts the rest of a line after the character, unless it is
+  inside quotes.
+- A file with one text column fails if the text has a `,`, `;`, `|` or tab
+  outside quotes. Set `delim` to a character that the file does not contain.
+- Only `"` is a quote character. A `'` is read as text.
+- An empty file fails. A file with only a header loads with no rows.
+- A `.csv.gz` file that is cut off or corrupt fails.
+- A `.csv.zst` file that is cut off can still load, with only part of its rows.
+  Check the row count with a `validate` rule if this matters.
+
+#### JSON files
+
+An empty file fails, and so does an array without its closing `]`. An empty
+array, `[]`, loads with no rows and one column named `json`. JSON and Parquet
+sources do not accept `options`.
+
+#### Postgres
+
+- Passwords do not appear in error messages.
+- A composite column arrives as a DuckDB `STRUCT`. Read a field with
+  `(address).city`.
+- In a `postgresql://` DSN, percent-encode a password that has `@` or `/`:
+  write `%40` for `@` and `%2F` for `/`.
 
 ### Outputs
 
@@ -197,5 +242,11 @@ waddler run examples/quack_client.yml
 
 You can also read from a hub by using `type: quack` as a source (same `url` /
 `table` / token). See `examples/quack_client.yml` and `examples/quack_hub.md`.
+
+- The hub refuses to start when its port is already in use.
+- Several clients can append to a new table at once.
+- Stopping the hub during an append can leave part of the batch in the table.
+  Check the table before you run the pipeline again, or rows can be added twice.
+
 The transport, authentication, and wire protocol are all DuckDB's Quack — there
 is no bespoke relay server to run or secure.

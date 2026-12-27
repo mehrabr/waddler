@@ -144,6 +144,11 @@ func validate(p *Pipeline) error {
 		if p.Output.Path == "" {
 			return fmt.Errorf("output (type=%s) requires a 'path'", p.Output.Type)
 		}
+		if p.Output.Type == "parquet" {
+			if err := CheckCompression(p.Output.Compression); err != nil {
+				return fmt.Errorf("output: %w", err)
+			}
+		}
 	case "motherduck":
 		if p.Output.Table == "" {
 			return fmt.Errorf("output (type=motherduck) requires a 'table'")
@@ -169,6 +174,16 @@ func validate(p *Pipeline) error {
 		}
 	}
 	return nil
+}
+
+// CheckCompression returns an error unless compression is empty or one that
+// waddler can write Parquet with.
+func CheckCompression(compression string) error {
+	switch compression {
+	case "", "snappy", "zstd", "gzip", "lz4", "uncompressed":
+		return nil
+	}
+	return fmt.Errorf("unsupported parquet compression %q (valid: snappy, zstd, gzip, lz4, uncompressed)", compression)
 }
 
 func requireMode(mode string) error {
