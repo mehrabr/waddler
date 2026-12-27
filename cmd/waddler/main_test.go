@@ -1,0 +1,382 @@
+package main_test
+
+import (
+	"context"
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	buildTimeout   = 9 * time.Minute // a cold build compiles against DuckDB
+	commandTimeout = time.Minute
+)
+
+// waddlerBin is the binary built once by TestMain.
+var waddlerBin string
+
+func TestMain(m *testing.M) { os.Exit(buildAndRun(m)) }
+
+func buildAndRun(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "waddler-commands-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create build dir:", err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+
+	waddlerBin = filepath.Join(dir, "waddler")
+	ctx, cancel := context.WithTimeout(context.Background(), buildTimeout)
+	defer cancel()
+	build := exec.CommandContext(ctx, "go", "build", "-o", waddlerBin, ".")
+	build.Env = append(os.Environ(), "CGO_ENABLED=1")
+	if out, err := build.CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build waddler: %v\n%s", err, out)
+		return 1
+	}
+	return m.Run()
+}
+
+// trackInputs stats everything the binary is built from or reads. Go's test
+// cache records only the files a test touches itself, not those used by go
+// build or the binary, so without this it would reuse a pass after they change.
+// It has no effect in TestMain, because recording starts in m.Run.
+var trackInputs = sync.OnceValue(func() error {
+	for _, name := range []string{"go.mod", "go.sum", "cmd", "internal", "testdata"} {
+		err := filepath.WalkDir(filepath.Join("..", "..", name), func(path string, _ fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			_, err = os.Stat(path)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+})
+
+type cmdResult struct {
+	exitCode       int
+	stdout, stderr string
+}
+
+// waddler runs the binary in an empty directory. A command that does not exit
+// by itself fails the test.
+func waddler(t *testing.T, args ...string) cmdResult {
+	t.Helper()
+	if err := trackInputs(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+
+	var stdout, stderr strings.Builder
+	cmd := exec.CommandContext(ctx, waddlerBin, args...)
+	cmd.Dir = t.TempDir()
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.WaitDelay = 5 * time.Second
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("waddler %v did not exit within %s\nstdout:\n%s\nstderr:\n%s", args, commandTimeout, &stdout, &stderr)
+	}
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		t.Fatalf("waddler %v did not run: %v", args, err)
+	}
+	return cmdResult{cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()}
+}
+
+func (r cmdResult) wantExit(t *testing.T, code int) {
+	t.Helper()
+	if r.exitCode != code {
+		t.Errorf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", r.exitCode, code, r.stdout, r.stderr)
+	}
+}
+
+func wantContains(t *testing.T, where, got string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s does not contain %q, got:\n%s", where, want, got)
+		}
+	}
+}
+
+// pipeline describes a CSV to CSV pipeline over testdata/. Zero fields get
+// working defaults; extra is appended as raw top-level YAML.
+type pipeline struct {
+	donations string
+	transform string
+	output    string
+	extra     string
+}
+
+const totalsSQL = `SELECT o.name, SUM(d.amount)::DECIMAL(10,2) AS total, COUNT(*) AS gifts
+FROM donations d JOIN donors o USING (donor_id) GROUP BY o.name ORDER BY o.name`
+
+// write saves the pipeline to a temporary folder and returns its path and the
+// path of the output it is configured to write.
+func (p pipeline) write(t *testing.T) (file, output string) {
+	t.Helper()
+	if p.donations == "" {
+		p.donations = testdata(t, "donations.csv")
+	}
+	if p.transform == "" {
+		p.transform = totalsSQL
+	}
+	dir := t.TempDir()
+	output = p.output
+	if output == "" {
+		output = filepath.Join(dir, "out", "totals.csv")
+	}
+	yaml := fmt.Sprintf(`name: donor-totals
+sources:
+  - {name: donations, type: csv, path: %q}
+  - {name: donors, type: csv, path: %q}
+transform: %q
+output: {type: csv, path: %q}
+%s
+`, p.donations, testdata(t, "donors.csv"), p.transform, output, p.extra)
+	return writeFile(t, dir, yaml), output
+}
+
+func writeFile(t *testing.T, dir, content string) string {
+	t.Helper()
+	file := filepath.Join(dir, "pipeline.yml")
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func testdata(t *testing.T, name string) string {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func wantNoFile(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s should not exist, stat error = %v", path, err)
+	}
+}
+
+// Rules over the default transform, which returns 3 rows, one with total 0.
+func rules(lines ...string) string {
+	return "validate:\n" + strings.Join(lines, "\n")
+}
+
+func zeroTotals(check string) string {
+	return "  - {name: zero totals, sql: 'SELECT COUNT(*) FROM ({transform}) WHERE total = 0', " + check + "}"
+}
+
+func rowCount(check string) string {
+	return "  - {name: row count, sql: 'SELECT COUNT(*) FROM ({transform})', " + check + "}"
+}
+
+func TestRun_WritesOutput(t *testing.T) {
+	file, output := pipeline{extra: rules(
+		zeroTotals("expect: 1"), rowCount("expect_min: 3"), rowCount("expect_max: 3"),
+	)}.write(t)
+
+	r := waddler(t, "run", file)
+	r.wantExit(t, 0)
+	wantContains(t, "stdout", r.stdout, "donor-totals: 3 rows", output)
+
+	f, err := os.Open(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"name", "total", "gifts"},
+		{"Alice Rao", "750.00", "2"},
+		{"Bob Kim", "75.00", "1"},
+		{"Carol Wu", "0.00", "1"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("output = %v, want %v", got, want)
+	}
+}
+
+func TestRun_FailureLeavesNoOutput(t *testing.T) {
+	missingCSV := filepath.Join(t.TempDir(), "absent.csv")
+	tests := []struct {
+		name     string
+		pipeline pipeline
+		want     []string
+	}{
+		{"expect", pipeline{extra: rules(zeroTotals("expect: 0"))},
+			[]string{"validation failed", `"zero totals": expected 0, got 1`}},
+		{"expect_min", pipeline{extra: rules(rowCount("expect_min: 4"))},
+			[]string{"validation failed", `"row count": expected >= 4, got 3`}},
+		{"expect_max", pipeline{extra: rules(rowCount("expect_max: 2"))},
+			[]string{"validation failed", `"row count": expected <= 2, got 3`}},
+		{"only first rule fails", pipeline{extra: rules(zeroTotals("expect: 0"), rowCount("expect: 3"))},
+			[]string{"validation failed", `"zero totals": expected 0, got 1`}},
+		{"only last rule fails", pipeline{extra: rules(zeroTotals("expect: 1"), rowCount("expect: 2"))},
+			[]string{"validation failed", `"row count": expected 2, got 3`}},
+		{"bad SQL", pipeline{transform: "SELECT no_such_column FROM donations"},
+			[]string{"transform error", "no_such_column"}},
+		{"missing source file", pipeline{donations: missingCSV},
+			[]string{`source "donations"`, "file not found: " + missingCSV}},
+		{"broken config", pipeline{transform: " "},
+			[]string{`pipeline "donor-totals" has no transform SQL`}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, output := tt.pipeline.write(t)
+			r := waddler(t, "run", file)
+			r.wantExit(t, 1)
+			wantContains(t, "stderr", r.stderr, tt.want...)
+			if r.stdout != "" {
+				t.Errorf("failed run wrote to stdout: %q", r.stdout)
+			}
+			wantNoFile(t, output)
+		})
+	}
+}
+
+// Both paths fail for root too, unlike a read-only folder.
+func TestRun_UnwritableOutput(t *testing.T) {
+	file := writeFile(t, t.TempDir(), "not a folder")
+	tests := []struct {
+		name, output string
+	}{
+		{"parent is a file", filepath.Join(file, "totals.csv")}, // fails creating the folder
+		{"path is a folder", t.TempDir()},                       // fails in the export itself
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pipelineFile, output := pipeline{output: tt.output}.write(t)
+			r := waddler(t, "run", pipelineFile)
+			r.wantExit(t, 1)
+			wantContains(t, "stderr", r.stderr, "pipeline failed: runner: output:")
+			if r.stdout != "" {
+				t.Errorf("failed run wrote to stdout: %q", r.stdout)
+			}
+			if info, err := os.Stat(output); err == nil && !info.IsDir() {
+				t.Errorf("failed run left a file at %s", output)
+			}
+		})
+	}
+}
+
+func TestValidate_GoodPipeline(t *testing.T) {
+	file, output := pipeline{}.write(t)
+	r := waddler(t, "validate", file)
+	r.wantExit(t, 0)
+	wantContains(t, "stdout", r.stdout, "pipeline config is valid")
+	wantNoFile(t, output) // validate must not run the pipeline
+}
+
+func TestValidate_BrokenPipeline(t *testing.T) {
+	noTransform, _ := pipeline{transform: " "}.write(t)
+	tests := []struct {
+		name, file, want string
+	}{
+		{"no transform", noTransform, `pipeline "donor-totals" has no transform SQL`},
+		{"no name", writeFile(t, t.TempDir(), "description: nameless\n"), "missing a 'name' field"},
+		{"not YAML", writeFile(t, t.TempDir(), "name: [unclosed\n"), "invalid YAML"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := waddler(t, "validate", tt.file)
+			r.wantExit(t, 1)
+			// Either stream: validate reports problems on stdout, unlike run.
+			output := r.stdout + r.stderr
+			wantContains(t, "output", output, tt.want)
+			if strings.Contains(output, "config is valid") {
+				t.Errorf("broken pipeline reported as valid:\n%s", output)
+			}
+		})
+	}
+}
+
+func TestMissingPipelineFile(t *testing.T) {
+	for _, command := range []string{"run", "validate", "serve"} {
+		t.Run(command, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "absent.yml")
+			r := waddler(t, command, file)
+			r.wantExit(t, 1)
+			wantContains(t, "output", r.stdout+r.stderr, "cannot read pipeline file", file)
+		})
+	}
+}
+
+func TestMissingArgument(t *testing.T) {
+	for _, command := range []string{"run", "validate", "serve"} {
+		t.Run(command, func(t *testing.T) {
+			r := waddler(t, command)
+			r.wantExit(t, 1)
+			wantContains(t, "stderr", r.stderr, "accepts 1 arg(s), received 0")
+		})
+	}
+}
+
+// A valid schedule blocks until interrupted, so only schedules that must be
+// rejected are tested here.
+func TestServe_RejectsSchedule(t *testing.T) {
+	tests := []struct {
+		name, extra, want string
+	}{
+		{"missing", "", "no 'schedule' field in pipeline"},
+		{"blank", `schedule: "  "`, "no 'schedule' field in pipeline"},
+		{"not cron", `schedule: "every morning"`, `invalid cron expression "every morning"`},
+		{"hour out of range", `schedule: "0 25 * * *"`, `invalid cron expression "0 25 * * *"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, output := pipeline{extra: tt.extra}.write(t)
+			r := waddler(t, "serve", file)
+			r.wantExit(t, 1)
+			wantContains(t, "stderr", r.stderr, tt.want)
+			if strings.Contains(r.stdout, "Scheduler running") {
+				t.Errorf("scheduler started: %q", r.stdout)
+			}
+			wantNoFile(t, output)
+		})
+	}
+}
+
+func TestSources_ListsTypes(t *testing.T) {
+	r := waddler(t, "sources")
+	r.wantExit(t, 0)
+
+	// Indented "type — description" lines, grouped by the heading above them.
+	got := map[string][]string{}
+	heading := ""
+	for _, line := range strings.Split(r.stdout, "\n") {
+		if name, _, ok := strings.Cut(line, " — "); ok && strings.HasPrefix(line, "  ") {
+			got[heading] = append(got[heading], strings.TrimSpace(name))
+		} else if line != "" && !strings.HasPrefix(line, " ") {
+			heading = strings.TrimSuffix(line, ":")
+		}
+	}
+	want := map[string][]string{
+		"Sources": {"csv", "json", "parquet", "postgres", "motherduck", "quack"},
+		"Outputs": {"parquet", "csv", "motherduck", "quack"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("listed types = %v, want %v\nstdout:\n%s", got, want, r.stdout)
+	}
+}
