@@ -1,6 +1,7 @@
 package hub_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -577,6 +581,78 @@ output: {type: quack, url: "quack:localhost:%d", table: numbers, mode: append}
 			}
 		})
 	}
+}
+
+// Quack sends a request again when its reply is lost. The hub then has
+// the rows of that request twice, and the append must not keep them.
+func TestHub_LostReplyAddsNoRowTwice(t *testing.T) {
+	const batch = 10_000
+	h := startHub(t, t.TempDir(), freePort(t))
+	h.mustPush(t, "numbers", "replace", "id\n-1\n")
+	rows, lost := 1, 0
+	for drop := 1; ; drop++ {
+		proxyPort, dropped := losingProxy(t, h.port, drop)
+		dir := t.TempDir()
+		input := filepath.Join(dir, "input.csv")
+		writeFile(t, input, "id\n0\n", 0o600)
+		out, err := runPipeline(dir, h.token, fmt.Sprintf(`name: hub-test-lost-reply
+sources:
+  - {name: input, type: csv, path: %q}
+transform: SELECT range AS id FROM range(%d)
+output: {type: quack, url: "quack:localhost:%d", table: numbers, mode: append}
+`, input, batch, proxyPort))
+		got := h.count(t, "numbers")
+		size := dropped()
+		t.Logf("lost the reply to request %d (%d bytes): %d rows added, client: %v", drop, size, got-rows, err)
+		if got != rows && got != rows+batch || err == nil && got != rows+batch {
+			t.Fatalf("%d rows, want %d or %d\n%s", got, rows, rows+batch, out)
+		}
+		rows = got
+		if size == 0 { // the append needed fewer requests than this
+			if err != nil {
+				t.Fatalf("no reply was lost, but the append failed: %v\n%s", err, out)
+			}
+			break
+		}
+		if size > 10_000 { // a block of rows
+			lost++
+		}
+	}
+	if lost == 0 {
+		t.Error("no request with rows lost its reply, so this proved nothing")
+	}
+}
+
+// losingProxy forwards requests to a hub. The hub answers all of them, but the
+// proxy cuts the connection instead of passing on reply number drop. dropped
+// returns the size of that request, or 0 if there was none.
+func losingProxy(t *testing.T, hubPort, drop int) (port int, dropped func() int) {
+	t.Helper()
+	var requests, size atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		resp, err := http.Post(fmt.Sprintf("http://localhost:%d%s", hubPort, r.URL.Path), r.Header.Get("Content-Type"), bytes.NewReader(body))
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		defer resp.Body.Close()
+		reply, err := io.ReadAll(resp.Body)
+		if n == int64(drop) {
+			size.Store(int64(len(body)))
+		}
+		if err != nil || n == int64(drop) {
+			panic(http.ErrAbortHandler) // closes the connection without a reply
+		}
+		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(reply)
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy.Listener.Addr().(*net.TCPAddr).Port, func() int { return int(size.Load()) }
 }
 
 func (h *hubProc) count(t *testing.T, table string) int {

@@ -12,6 +12,16 @@ import (
 type fakeDB struct {
 	errs []error
 	ran  []string // the first word of each statement
+	nums []int64  // results of the counts, in order
+}
+
+func (f *fakeDB) ScalarInt64(query string) (int64, error) {
+	if err := f.Exec(query); err != nil {
+		return 0, err
+	}
+	n := f.nums[0]
+	f.nums = f.nums[1:]
+	return n, nil
 }
 
 func (f *fakeDB) Exec(query string, _ ...any) error {
@@ -67,21 +77,27 @@ func TestWriteTo_RetriesOnlyCreateConflicts(t *testing.T) {
 
 func TestInsertWhole(t *testing.T) {
 	fail := errors.New("connection lost")
+	// begin, count before, insert, count after, count the result, commit or roll back
+	all := strings.Fields("CALL SELECT INSERT SELECT SELECT CALL")
+	at := func(step int, err error) []error { return append(make([]error, step), err) }
 	for name, tc := range map[string]struct {
 		errs []error
+		nums []int64
 		ran  []string
 		want string
 	}{
-		"works":        {nil, []string{"CALL", "INSERT", "CALL"}, ""},
-		"begin fails":  {[]error{fail}, []string{"CALL"}, "connection lost"},
-		"insert fails": {[]error{nil, fail}, []string{"CALL", "INSERT", "CALL"}, "no rows were added: connection lost"},
-		"commit is refused": {[]error{nil, nil, errors.New("Failed to commit: Transaction conflict")},
-			[]string{"CALL", "INSERT", "CALL"}, "no rows were added: Failed to commit"},
-		"commit fails": {[]error{nil, nil, fail}, []string{"CALL", "INSERT", "CALL"}, "either all of its rows were added or none"},
+		"works":              {nil, []int64{5, 8, 3}, all, ""},
+		"begin fails":        {at(0, fail), nil, []string{"CALL"}, "connection lost"},
+		"first count fails":  {at(1, fail), nil, strings.Fields("CALL SELECT CALL"), "no rows were added: connection lost"},
+		"insert fails":       {at(2, fail), []int64{5}, strings.Fields("CALL SELECT INSERT CALL"), "no rows were added: connection lost"},
+		"second count fails": {at(3, fail), []int64{5}, strings.Fields("CALL SELECT INSERT SELECT CALL"), "no rows were added: connection lost"},
+		"rows twice":         {nil, []int64{5, 9, 3}, all, "no rows were added: the hub received 4 rows instead of 3"},
+		"commit is refused":  {at(5, errors.New("Failed to commit: Transaction conflict")), []int64{5, 8, 3}, all, "no rows were added: Failed to commit"},
+		"commit fails":       {at(5, fail), []int64{5, 8, 3}, all, "either all of its rows were added or none"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			db := &fakeDB{errs: tc.errs}
-			err := insertWhole(db, "hub", "INSERT INTO t")
+			db := &fakeDB{errs: tc.errs, nums: tc.nums}
+			err := insertWhole(db, "hub", "t", "INSERT INTO t", "SELECT 1")
 			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("got error %v, want %q", err, tc.want)
 			}

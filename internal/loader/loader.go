@@ -104,7 +104,9 @@ func writeQuack(eng *engine.Engine, out config.Output, resultSQL string) (string
 		return "", fmt.Errorf("loader: attach quack hub (check url and token): %w", err)
 	}
 	target := sqlutil.QuoteIdent(alias) + ".main." + sqlutil.QuoteIdent(out.Table)
-	insert := func(insertSQL string) error { return insertWhole(eng, sqlutil.QuoteIdent(alias), insertSQL) }
+	insert := func(insertSQL string) error {
+		return insertWhole(eng, sqlutil.QuoteIdent(alias), sqlutil.QuoteIdent(out.Table), insertSQL, resultSQL)
+	}
 	if err := writeTo(eng, insert, target, out.Mode, resultSQL); err != nil {
 		return "", fmt.Errorf("loader: quack: %w", err)
 	}
@@ -114,6 +116,7 @@ func writeQuack(eng *engine.Engine, out config.Output, resultSQL string) (string
 // execer is the part of *engine.Engine that writeTo needs.
 type execer interface {
 	Exec(query string, args ...any) error
+	ScalarInt64(query string) (int64, error)
 }
 
 // writeTo writes resultSQL into an attached target table, in replace (default)
@@ -144,16 +147,41 @@ func writeTo(eng execer, insert func(string) error, target, mode, resultSQL stri
 // transaction, so the transaction is opened on the hub. Its rows stay invisible
 // if this process dies, but the hub keeps it open until it restarts. CREATE OR
 // REPLACE needs none of this: Quack runs it in such a transaction already.
-func insertWhole(eng execer, hub, insertSQL string) error {
+//
+// Quack also sends a block again when the reply to it is lost, and the hub then
+// adds its rows twice. So the rows are counted before the commit. A copy that
+// arrives between the count and the commit is not noticed; that takes a hub that
+// hung for longer than Quack waits for a reply.
+func insertWhole(eng execer, hub, table, insertSQL, resultSQL string) error {
 	onHub := func(sql string) error { return eng.Exec("CALL " + hub + ".query('" + sql + "')") }
+	count := "SELECT * FROM " + hub + ".query(" + sqlutil.QuoteLiteral("SELECT count(*) FROM main."+table) + ")"
 	if err := onHub("BEGIN TRANSACTION"); err != nil {
 		return err
 	}
-	if err := eng.Exec(insertSQL); err != nil {
+	err := func() error {
+		before, err := eng.ScalarInt64(count)
+		if err != nil {
+			return err
+		}
+		if err := eng.Exec(insertSQL); err != nil {
+			return err
+		}
+		after, err := eng.ScalarInt64(count)
+		if err != nil {
+			return err
+		}
+		want, err := eng.ScalarInt64("SELECT count(*) FROM (" + resultSQL + ") AS _src")
+		if err == nil && after-before != want {
+			err = fmt.Errorf("the hub received %d rows instead of %d, probably because the network lost a reply; run this again",
+				after-before, want)
+		}
+		return err
+	}()
+	if err != nil {
 		_ = onHub("ROLLBACK") // fails if the hub is gone, and the transaction with it
 		return fmt.Errorf("no rows were added: %w", err)
 	}
-	err := onHub("COMMIT")
+	err = onHub("COMMIT")
 	if err != nil && strings.Contains(err.Error(), "Failed to commit") { // such as when the table was replaced meanwhile
 		return fmt.Errorf("no rows were added: %w", err)
 	}

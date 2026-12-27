@@ -249,7 +249,10 @@ You can also read from a hub by using `type: quack` as a source (same `url` /
 - If a client is killed during an append or a replace, restart the hub when you
   can. Until then it keeps the unfinished rows in memory and cannot tidy up its
   database file, and after a killed replace that table cannot be replaced again.
-- If the network loses a reply during an append, Quack can send some rows twice.
+- If the network loses a reply during an append, the run can fail. Run it again
+  only if the error says that no rows were added. Otherwise check the table first.
+- Rows can still be added twice without an error in two cases: a `replace` that
+  loses a reply, and an append while the hub hangs for more than 30 seconds.
 
 The transport, authentication, and wire protocol are all DuckDB's Quack — there
 is no bespoke relay server to run or secure.
