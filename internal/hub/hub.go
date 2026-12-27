@@ -8,12 +8,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -179,21 +183,64 @@ func splitListen(listen string) (host, port string) {
 }
 
 // loadOrCreateToken returns the token in path, generating and persisting a new
-// one (0600) if the file is missing or empty.
+// one (0600) if the file is missing or empty. A file that holds a token is left
+// as it is, mode included.
 func loadOrCreateToken(path string) (string, error) {
-	if b, err := os.ReadFile(path); err == nil {
-		if tok := strings.TrimSpace(string(b)); tok != "" {
-			return tok, nil
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("hub: read token file: %w", err)
+	}
+	if tok := strings.TrimSpace(string(b)); tok != "" {
+		if info, err := os.Stat(path); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			slog.Warn("other users may have access to the hub token file", "file", path, "mode", info.Mode().Perm().String())
 		}
+		return tok, nil
 	}
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
 		return "", fmt.Errorf("hub: generate token: %w", err)
 	}
 	tok := hex.EncodeToString(buf)
-	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+	if err := writePrivate(path, tok+"\n"); err != nil {
 		return "", fmt.Errorf("hub: write token file %q: %w", path, err)
 	}
 	slog.Info("generated new hub token", "file", path)
 	return tok, nil
+}
+
+// writePrivate replaces path with a file that only its owner can read. Writing
+// into an existing file would keep its mode, and anyone who already has it open
+// could read the new content whatever its mode is.
+func writePrivate(path, content string) error {
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return errors.New("not a regular file") // such as a device, which must not be replaced
+	}
+	// Write where a link points, also if nothing is there yet, and keep the link.
+	for {
+		link, err := os.Readlink(path)
+		if err != nil {
+			break // not a link
+		}
+		if !filepath.IsAbs(link) {
+			dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			link = filepath.Join(dir, link)
+		}
+		path = link
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".waddler-token-*") // mode 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // fails once the file is renamed
+	_, err = f.WriteString(content)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
