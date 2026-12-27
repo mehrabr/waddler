@@ -15,15 +15,14 @@ CGO_ENABLED=1 go test -count=1 ./...
 (cd examples && ../waddler run donor_report.yml)    # writes examples/output/
 ```
 
-The tests need network access, because DuckDB downloads its postgres and quack
-extensions. A plain `go test` skips tests whose tools are missing. To run them
+The tests need network access, because DuckDB downloads its postgres
+extension. A plain `go test` skips tests whose tools are missing. To run them
 all, as the pull request check does, install the Postgres client and server
 programs (`psql`, `initdb`, `pg_ctl`) and start a Postgres you can create schemas
 in:
 
 ```bash
 export WADDLER_TEST_POSTGRES_DSN="host=localhost port=5432 user=postgres dbname=postgres"
-export WADDLER_TEST_REQUIRE_QUACK=1
 CGO_ENABLED=1 go test -count=1 -v ./... 2>&1 | tee /tmp/waddler-test.log
 grep -e '^FAIL' -e '--- SKIP' /tmp/waddler-test.log    # should print nothing
 ```
@@ -52,8 +51,6 @@ nothing: there are no tags, prebuilt binaries or deploys.
 | CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. File names with `[`, `*` or `?` | Yes |
 | Transform | A semicolon or comment at the end, and that two statements fail | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
-| Quack source and output | Replace, append, wrong token, eight appends at once to an existing or a new table | Yes, with network access |
-| `waddler hub` | Data and token survive a restart, clean stop, token file mode, port in use. Appends cut short by the hub or the client stopping, and lost replies | Yes, with network access |
 | `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names | Yes |
 | `serve` | Rejects a missing or invalid schedule. No test waits for a scheduled run | Yes, by running it with `* * * * *` |
-| MotherDuck source and output | Output config only. No test connects | No, needs a real token |
+| MotherDuck source and output | Output config, and replace and append against a local database. No test connects | No, needs a real token |

@@ -1,8 +1,6 @@
 package engine_test
 
 import (
-	"os"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -67,28 +65,5 @@ func TestMaterialize_TwoStatementsFail(t *testing.T) {
 		if got, err := materialize(t, query); err == nil || !strings.Contains(err.Error(), "syntax error") {
 			t.Errorf("%q: got %q, error %v, want a syntax error", query, got, err)
 		}
-	}
-}
-
-func TestRequireDuckDB_NamesTheDriverInGoMod(t *testing.T) {
-	mod, err := os.ReadFile("../../go.mod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	driver := regexp.MustCompile(`(?m)^\s*(\S+/duckdb-go/v\d+) `).FindSubmatch(mod)
-	if driver == nil {
-		t.Fatal("no DuckDB driver in go.mod")
-	}
-	eng, err := engine.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer eng.Close()
-	if err := eng.RequireDuckDB(1, 5, 3); err != nil {
-		t.Errorf("the bundled DuckDB is rejected: %v", err)
-	}
-	want := "go get " + string(driver[1]) + "@latest"
-	if err := eng.RequireDuckDB(99, 0, 0); err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("error = %v, want one that contains %q", err, want)
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/mehrabr/waddler/internal/config"
-	"github.com/mehrabr/waddler/internal/hub"
 	"github.com/mehrabr/waddler/internal/runner"
 )
 
@@ -22,7 +21,7 @@ func main() {
 		Short:   "Zero-code ETL pipelines powered by DuckDB",
 		Version: version,
 	}
-	root.AddCommand(cmdRun(), cmdValidate(), cmdServe(), cmdSources(), cmdHub())
+	root.AddCommand(cmdRun(), cmdValidate(), cmdServe(), cmdSources())
 	if err := root.Execute(); err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
@@ -94,29 +93,6 @@ func cmdServe() *cobra.Command {
 	}
 }
 
-func cmdHub() *cobra.Command {
-	var (
-		dbPath    string
-		listen    string
-		tokenFile string
-	)
-	cmd := &cobra.Command{
-		Use:   "hub",
-		Short: "Serve a DuckDB database over Quack so other waddler runs can push to it",
-		Long: "Serve a persistent DuckDB file over DuckDB's native Quack protocol.\n" +
-			"Branch pipelines push results to it with a `quack` output. The auth\n" +
-			"token is written to --token-file on first start; share it with clients\n" +
-			"as the WADDLER_QUACK_TOKEN environment variable.",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return hub.Serve(hub.Config{DBPath: dbPath, Listen: listen, TokenFile: tokenFile})
-		},
-	}
-	cmd.Flags().StringVar(&dbPath, "db", "./hub.duckdb", "path to the persistent DuckDB file the hub serves")
-	cmd.Flags().StringVar(&listen, "listen", "0.0.0.0:9494", "host:port to serve Quack on")
-	cmd.Flags().StringVar(&tokenFile, "token-file", "./hub.token", "file holding the hub auth token (created on first start)")
-	return cmd
-}
-
 func cmdSources() *cobra.Command {
 	return &cobra.Command{
 		Use:   "sources",
@@ -128,20 +104,15 @@ func cmdSources() *cobra.Command {
   parquet    — local Parquet file (path required)
   postgres   — PostgreSQL table (dsn + table required; dsn may use ${VAR})
   motherduck — MotherDuck cloud table (table required; MOTHERDUCK_TOKEN env or token: ${VAR})
-  quack      — table on a waddler hub over Quack (url + table required; WADDLER_QUACK_TOKEN env or token: ${VAR})
 
 Outputs:
   parquet    — local Parquet file (path required; optional compression)
   csv        — local CSV file (path required)
   motherduck — MotherDuck cloud table (table required; mode: replace|append)
-  quack      — table on a waddler hub over Quack (url + table required; mode: replace|append)
 
 Schedule field (optional):
   Standard cron expression, e.g. "0 6 * * *" (daily at 6am).
-  Use with: waddler serve pipeline.yml
-
-Run a hub:
-  waddler hub --listen 0.0.0.0:9494 --token-file hub.token`)
+  Use with: waddler serve pipeline.yml`)
 		},
 	}
 }

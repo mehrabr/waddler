@@ -32,7 +32,6 @@ jobs:
     env:
       CGO_ENABLED: "1"
       WADDLER_TEST_POSTGRES_DSN: host=localhost port=5432 user=postgres dbname=postgres
-      WADDLER_TEST_REQUIRE_QUACK: "1"
     steps:
       - uses: actions/checkout@v7
         with:

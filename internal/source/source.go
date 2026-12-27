@@ -34,8 +34,6 @@ func Register(eng *engine.Engine, s config.Source) error {
 		return registerPostgres(eng, s)
 	case "motherduck":
 		return registerMotherDuck(eng, s)
-	case "quack":
-		return registerQuack(eng, s)
 	default:
 		return fmt.Errorf("source: unknown type %q", s.Type)
 	}
@@ -473,38 +471,6 @@ func registerMotherDuck(eng *engine.Engine, s config.Source) error {
 	return eng.CreateView(s.Name, selectSQL)
 }
 
-// registerQuack reads a table from a DuckDB hub over the native Quack protocol
-// (a `waddler hub`, or any quack_serve endpoint). The ATTACH alias is
-// "quack_<source.name>".
-func registerQuack(eng *engine.Engine, s config.Source) error {
-	if s.Table == "" {
-		return fmt.Errorf("source %q: quack requires a 'table' field", s.Name)
-	}
-	if s.URL == "" {
-		return fmt.Errorf("source %q: quack requires a 'url' field (e.g. quack:hub.example.com:9494)", s.Name)
-	}
-	if err := eng.RequireDuckDB(1, 5, 3); err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
-	}
-	token, err := quackToken(s.Token)
-	if err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
-	}
-	for _, stmt := range []string{"INSTALL quack", "LOAD quack"} {
-		if err := eng.Exec(stmt); err != nil {
-			return fmt.Errorf("source %q: load quack extension: %w", s.Name, err)
-		}
-	}
-	alias := "quack_" + s.Name
-	attachSQL := fmt.Sprintf("ATTACH %s AS %s (TYPE quack, TOKEN %s)",
-		sqlutil.QuoteLiteral(s.URL), sqlutil.QuoteIdent(alias), sqlutil.QuoteLiteral(token))
-	if err := eng.Exec(attachSQL); err != nil {
-		return fmt.Errorf("source %q: attach quack hub (check url and token): %w", s.Name, err)
-	}
-	selectSQL := fmt.Sprintf("SELECT * FROM %s.main.%s", sqlutil.QuoteIdent(alias), sqlutil.QuoteIdent(s.Table))
-	return eng.CreateView(s.Name, selectSQL)
-}
-
 // motherduckToken resolves a token from the (optional) ${VAR} field, falling
 // back to the MOTHERDUCK_TOKEN environment variable.
 func motherduckToken(field string) (string, error) {
@@ -515,16 +481,4 @@ func motherduckToken(field string) (string, error) {
 		return tok, nil
 	}
 	return "", fmt.Errorf("set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field")
-}
-
-// quackToken resolves a token from the (optional) ${VAR} field, falling back to
-// the WADDLER_QUACK_TOKEN environment variable.
-func quackToken(field string) (string, error) {
-	if field != "" {
-		return secret.Expand(field)
-	}
-	if tok := os.Getenv("WADDLER_QUACK_TOKEN"); tok != "" {
-		return tok, nil
-	}
-	return "", fmt.Errorf("set the WADDLER_QUACK_TOKEN environment variable, or a token: ${VAR} field")
 }

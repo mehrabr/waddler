@@ -25,22 +25,20 @@ type Source struct {
 	Type     string            `yaml:"type"`
 	Path     string            `yaml:"path"`     // csv, json, parquet
 	DSN      string            `yaml:"dsn"`      // postgres (may use ${VAR})
-	URL      string            `yaml:"url"`      // quack (e.g. quack:host:port)
-	Table    string            `yaml:"table"`    // postgres, motherduck, quack
+	Table    string            `yaml:"table"`    // postgres, motherduck
 	Database string            `yaml:"database"` // motherduck
-	Token    string            `yaml:"token"`    // motherduck, quack — must use ${VAR}
+	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
 }
 
 type Output struct {
 	Type        string `yaml:"type"`
 	Path        string `yaml:"path"`        // parquet, csv
-	URL         string `yaml:"url"`         // quack (e.g. quack:host:port)
 	Database    string `yaml:"database"`    // motherduck
-	Table       string `yaml:"table"`       // motherduck, quack
+	Table       string `yaml:"table"`       // motherduck
 	Compression string `yaml:"compression"` // parquet
-	Mode        string `yaml:"mode"`        // motherduck/quack: replace (default) | append
-	Token       string `yaml:"token"`       // motherduck, quack — must use ${VAR}
+	Mode        string `yaml:"mode"`        // motherduck: replace (default) | append
+	Token       string `yaml:"token"`       // motherduck — must use ${VAR}
 }
 
 // Assertion is one data-quality rule in the validate[] block.
@@ -70,11 +68,11 @@ func Load(path string) (*Pipeline, error) {
 }
 
 var validSourceTypes = map[string]bool{
-	"csv": true, "json": true, "parquet": true, "postgres": true, "motherduck": true, "quack": true,
+	"csv": true, "json": true, "parquet": true, "postgres": true, "motherduck": true,
 }
 
 var validOutputTypes = map[string]bool{
-	"parquet": true, "csv": true, "motherduck": true, "quack": true,
+	"parquet": true, "csv": true, "motherduck": true,
 }
 
 func validate(p *Pipeline) error {
@@ -102,7 +100,7 @@ func validate(p *Pipeline) error {
 		seen[s.Name] = true
 
 		if !validSourceTypes[s.Type] {
-			return fmt.Errorf("source %q has unknown type %q (valid: csv, json, parquet, postgres, motherduck, quack)", s.Name, s.Type)
+			return fmt.Errorf("source %q has unknown type %q (valid: csv, json, parquet, postgres, motherduck)", s.Name, s.Type)
 		}
 		switch s.Type {
 		case "csv", "json", "parquet":
@@ -123,21 +121,11 @@ func validate(p *Pipeline) error {
 			if err := requireEnvToken(fmt.Sprintf("source %q token", s.Name), s.Token); err != nil {
 				return err
 			}
-		case "quack":
-			if s.Table == "" {
-				return fmt.Errorf("source %q (type=quack) requires a 'table'", s.Name)
-			}
-			if err := requireQuackURL(fmt.Sprintf("source %q", s.Name), s.URL); err != nil {
-				return err
-			}
-			if err := requireEnvToken(fmt.Sprintf("source %q token", s.Name), s.Token); err != nil {
-				return err
-			}
 		}
 	}
 
 	if !validOutputTypes[p.Output.Type] {
-		return fmt.Errorf("output type %q is not supported (valid: parquet, csv, motherduck, quack)", p.Output.Type)
+		return fmt.Errorf("output type %q is not supported (valid: parquet, csv, motherduck)", p.Output.Type)
 	}
 	switch p.Output.Type {
 	case "parquet", "csv":
@@ -152,19 +140,6 @@ func validate(p *Pipeline) error {
 	case "motherduck":
 		if p.Output.Table == "" {
 			return fmt.Errorf("output (type=motherduck) requires a 'table'")
-		}
-		if err := requireMode(p.Output.Mode); err != nil {
-			return err
-		}
-		if err := requireEnvToken("output token", p.Output.Token); err != nil {
-			return err
-		}
-	case "quack":
-		if p.Output.Table == "" {
-			return fmt.Errorf("output (type=quack) requires a 'table'")
-		}
-		if err := requireQuackURL("output", p.Output.URL); err != nil {
-			return err
 		}
 		if err := requireMode(p.Output.Mode); err != nil {
 			return err
@@ -193,17 +168,6 @@ func requireMode(mode string) error {
 	return nil
 }
 
-// requireQuackURL checks that a quack endpoint URL is present and well-formed.
-func requireQuackURL(field, url string) error {
-	if url == "" {
-		return fmt.Errorf("%s (type=quack) requires a 'url' (e.g. quack:hub.example.com:9494)", field)
-	}
-	if !strings.HasPrefix(url, "quack:") {
-		return fmt.Errorf("%s url must start with 'quack:' (got %q)", field, url)
-	}
-	return nil
-}
-
 // requireEnvToken rejects bare literal tokens in YAML — they must reference an
 // environment variable via ${VAR}. An empty token is allowed (the token then
 // comes from an environment variable resolved at run time).
@@ -212,7 +176,7 @@ func requireEnvToken(field, token string) error {
 		return nil
 	}
 	if !strings.Contains(token, "${") {
-		return fmt.Errorf("%s must reference an environment variable, e.g. token: ${WADDLER_QUACK_TOKEN} — never put secrets in YAML files", field)
+		return fmt.Errorf("%s must reference an environment variable, e.g. token: ${MOTHERDUCK_TOKEN} — never put secrets in YAML files", field)
 	}
 	return nil
 }
