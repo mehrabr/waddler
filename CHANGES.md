@@ -151,7 +151,8 @@ Some of these pipelines ran before but lost rows without saying so.
 12. **Several clients can append to a new hub table at once.** Before, some
     failed with a write conflict.
 13. **An append to a hub adds all of its rows or none.** Before, stopping the hub
-    or the client halfway left part of the batch in the table.
+    or the client halfway left part of the batch in the table, and a reply lost
+    by the network could add some rows twice. The README lists what remains.
 14. **A transform may end with a semicolon or a comment.** Two statements still
     fail.
 15. **`validate` rejects an unsupported Parquet compression.** Before, only the
