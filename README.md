@@ -122,12 +122,16 @@ sources:
 - Only `"` is a quote character. A `'` is read as text.
 - An empty file fails. A file with only a header loads with no rows.
 - A `.csv.gz` or `.csv.zst` file that is cut off or corrupt fails.
+- Column types come from the whole file. One `n/a` in a column of numbers makes
+  the whole column text. Add a `validate` rule if a column must be numeric.
+- A column of whole numbers that also has decimals, or numbers of more than 19
+  digits, keeps about 15 digits of each number.
 
 #### JSON files
 
 An empty file fails, and so does an array without its closing `]`. An empty
 array, `[]`, loads with no rows and one column named `json`. JSON and Parquet
-sources do not accept `options`.
+sources do not accept `options`. Column types come from the whole file.
 
 #### Postgres
 
@@ -208,7 +212,33 @@ gofmt -l .                      # should print nothing
 
 MIT — see [LICENSE](LICENSE).
 
-## Quack hub: push results to a shared DuckDB
+## Several branches, one report
+
+Let each branch write one Parquet file to a shared or synced folder:
+
+```yaml
+output:
+  type: parquet
+  path: /shared/donor_report/north.parquet   # one name per branch
+```
+
+Then query the whole folder with DuckDB:
+
+```sql
+SELECT * FROM read_parquet('/shared/donor_report/*.parquet', union_by_name = true, filename = true);
+```
+
+There is no server, token or open port. Each run replaces the branch's own file,
+so running it twice does not add rows twice. To keep older reports, change the
+file name for each period.
+
+## Quack hub: push results to a shared DuckDB (experimental)
+
+Use this only if several clients must write to one live DuckDB. For most reports,
+the shared folder above is simpler. It is experimental: the Quack protocol can
+still change, and the hub speaks plain HTTP while Quack uses HTTPS for every
+address except `localhost`. So clients on other machines cannot reach it without
+a TLS proxy, and waddler is not tested with one.
 
 A `waddler hub` serves a persistent DuckDB file over DuckDB's native **Quack**
 protocol. Branch pipelines push their results to it with a `quack` output —
@@ -227,7 +257,7 @@ Point a pipeline at it:
 ```yaml
 output:
   type: quack
-  url: quack:hub.example.com:9494
+  url: quack:localhost:9494
   table: donor_report
   mode: replace            # or append
   token: ${WADDLER_QUACK_TOKEN}

@@ -49,7 +49,7 @@ nothing: there are no tags, prebuilt binaries or deploys.
 
 | Surface | What the tests check | Can an agent check it alone? |
 |---|---|---|
-| CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. CSV options. File names with `[`, `*` or `?` | Yes |
+| CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. File names with `[`, `*` or `?` | Yes |
 | Transform | A semicolon or comment at the end, and that two statements fail | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
 | Quack source and output | Replace, append, wrong token, eight appends at once to an existing or a new table | Yes, with network access |
