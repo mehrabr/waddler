@@ -1,0 +1,9 @@
+id,name,note,amount,joined,active
+1,"Khan, Amina","said ""hello"", then left",1234.5,2024-01-15,true
+2,Zoë Müller,"line one
+line two
+
+line four",-0.25,2023-12-31,false
+3,山田太郎,🦆 naïve café,0,2024-02-29,true
+4,,,,,
+5,O'Brien,  padded  ,99.99,1999-07-04,false
