@@ -18,6 +18,13 @@ import (
 // human-readable description of where it went.
 func Write(eng *engine.Engine, p *config.Pipeline, resultSQL string) (string, error) {
 	out := p.Output
+	if rest, ok := strings.CutPrefix(out.Path, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("loader: %w", err)
+		}
+		out.Path = filepath.Join(home, rest)
+	}
 	switch out.Type {
 	case "parquet":
 		if err := ensureDir(out.Path); err != nil {
@@ -44,14 +51,20 @@ func Write(eng *engine.Engine, p *config.Pipeline, resultSQL string) (string, er
 // So path never holds part of a result, even if waddler is killed or two runs
 // write at once. The new file's name ends in .tmp, so *.csv does not match it.
 func replaceFile(path string, write func(path string) error) error {
-	if strings.Contains(path, "://") {
-		return write(path) // DuckDB writes to s3:// and the like, which cannot be renamed here
+	// These cannot be renamed here: s3:// and other addresses, and /dev/stdout,
+	// which can be a link to a log that others are writing.
+	if strings.Contains(path, "://") || strings.HasPrefix(path, "file:") || strings.HasPrefix(path, "/dev/") {
+		return write(path)
 	}
-	if real, err := filepath.EvalSymlinks(path); err == nil {
+	if _, err := os.Lstat(path); err == nil {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return write(path) // a link to a file that does not exist yet
+		}
 		path = real // keep a link, and replace the file that it names
 	}
 	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
-		return write(path) // such as /dev/stdout
+		return write(path) // such as a named pipe
 	}
 	tmp := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
 	defer os.Remove(tmp) // does nothing after the rename

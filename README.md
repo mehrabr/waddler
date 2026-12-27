@@ -152,7 +152,7 @@ sources do not accept `options`. Column types come from the whole file.
 
 A local file is written under a temporary name that ends in `.tmp`, then renamed.
 A run that is killed can leave that `.tmp` file, but never a partial result under
-the real name. A `.csv.gz` or `.csv.zst` path is compressed.
+the real name. Paths that start with `/dev/` or `file:` are written directly. A `.csv.gz` or `.csv.zst` path is compressed.
 
 ### Validation
 

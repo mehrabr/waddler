@@ -70,9 +70,10 @@ func Load(path string) (*Pipeline, error) {
 	// checks under it never run.
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("invalid YAML in %q: %s", path, unknownKey.ReplaceAllString(err.Error(), `unknown key "$1"`))
+		return nil, fmt.Errorf("invalid YAML in %q: %s", path, unknownKey.ReplaceAllStringFunc(err.Error(), nameKey))
 	}
-	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+	var rest any
+	if err := dec.Decode(&rest); !errors.Is(err, io.EOF) && (err != nil || rest != nil) {
 		return nil, fmt.Errorf("invalid YAML in %q: a file holds one pipeline; remove the second one, after ---", path)
 	}
 	return &p, validate(&p)
@@ -80,6 +81,16 @@ func Load(path string) (*Pipeline, error) {
 
 // unknownKey matches the yaml package's message, which names a Go type.
 var unknownKey = regexp.MustCompile(`field (.+) not found in type config\.\w+`)
+var plainKey = regexp.MustCompile(`^\w{1,40}$`)
+
+// nameKey does not repeat a key that is not a plain word. Without a space after
+// the colon, {dsn:postgres://user:password@host} is one key.
+func nameKey(message string) string {
+	if key := unknownKey.FindStringSubmatch(message)[1]; plainKey.MatchString(key) {
+		return fmt.Sprintf("unknown key %q", key)
+	}
+	return "unknown key (not shown, it may hold a password); check the space after each colon"
+}
 
 var validSourceTypes = map[string]bool{
 	"csv": true, "json": true, "parquet": true, "postgres": true, "motherduck": true,

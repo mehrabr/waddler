@@ -407,3 +407,25 @@ func TestRun_KilledRunLeavesNoPartialOutput(t *testing.T) {
 	<-exited
 	wantNoFile(t, output)
 }
+
+func TestRun_HomeFolderOutput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	file, _ := pipeline{output: "~/reports/totals.csv"}.write(t)
+	waddler(t, "run", file).wantExit(t, 0)
+	if _, err := os.Stat(filepath.Join(home, "reports", "totals.csv")); err != nil {
+		t.Error(err)
+	}
+}
+
+// Standard output is often a log that other programs add to.
+func TestRun_StdoutKeepsTheLog(t *testing.T) {
+	file, _ := pipeline{output: "/dev/stdout"}.write(t)
+	log := filepath.Join(t.TempDir(), "log")
+	cmd := exec.Command("sh", "-c", `"$0" run "$1" >"$2" 2>/dev/null && echo after >>"$2"`, waddlerBin, file, log)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got, _ := os.ReadFile(log)
+	wantContains(t, "log", string(got), "after") // lost if the run renames a file over the log
+}

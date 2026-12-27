@@ -245,6 +245,9 @@ output: {type: csv, path: out.csv}
 	if _, err := config.Load(writeTmp(t, good)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := config.Load(writeTmp(t, good+"---\n# the end\n")); err != nil {
+		t.Errorf("a comment after --- failed: %v", err)
+	}
 	tests := []struct{ name, old, new, want string }{
 		{"top-level key", "validate:", "validates:", `line 4: unknown key "validates"`},
 		{"rule key", "expect: 1", "expected: 1", `unknown key "expected"`},
@@ -255,6 +258,7 @@ output: {type: csv, path: out.csv}
 		{"rule without SQL", `sql: "SELECT 1", `, "", `rule "rows" has no 'sql'`},
 		{"rule without name or SQL", `name: rows, sql: "SELECT 1", `, "", "rule #1 has no 'sql'"},
 		{"append to a file", "path: out.csv", "path: out.csv, mode: append", "only for motherduck"},
+		{"DSN as a key", "name: t,", "'dsn:postgres://u:hunter2@h/d': x, name: t,", "unknown key (not shown"},
 		{"second pipeline", "output: {type: csv, path: out.csv}\n", "output: {type: csv, path: out.csv}\n---\nname: q\n", "one pipeline"},
 	}
 	for _, tt := range tests {
@@ -264,7 +268,7 @@ output: {type: csv, path: out.csv}
 				t.Fatal("the test changed nothing")
 			}
 			_, err := config.Load(writeTmp(t, changed))
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "hunter2") {
 				t.Errorf("error = %v, want %q", err, tt.want)
 			}
 		})

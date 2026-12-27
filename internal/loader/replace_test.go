@@ -78,3 +78,15 @@ func TestReplaceFile_KeepsLink(t *testing.T) {
 		t.Errorf("the link was replaced: %v %v", info, err)
 	}
 }
+
+func TestReplaceFile_NewLinkTarget(t *testing.T) {
+	dir, linkDir := t.TempDir(), t.TempDir()
+	link := filepath.Join(linkDir, "latest.csv")
+	if err := os.Symlink(filepath.Join(dir, "real.csv"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceFile(link, fill("new")); err != nil {
+		t.Fatal(err)
+	}
+	wantFiles(t, dir, map[string]string{"real.csv": "new"})
+}

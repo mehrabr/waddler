@@ -201,7 +201,9 @@ Some of these pipelines ran before but lost rows without saying so.
   comments.
 - **A killed run no longer leaves part of a file under the output's name**, and
   two runs that write the same file no longer mix their results. The last one to
-  finish wins.
+  finish wins. If the output path is a link, the file it points to is replaced
+  and the link stays.
+- An output path that starts with `~/` no longer creates a folder named `~`.
 - **`mode: append` on a `parquet` or `csv` output fails.** Before, it was ignored
   and the file was replaced.
 - The README no longer says "zero-code" or "one static binary". You write the
