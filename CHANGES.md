@@ -114,3 +114,55 @@ relay that was removed during the cleanup.
   the tool.
 
 This is the foundation for the next milestone — see `docs/ROADMAP.md`.
+
+---
+
+# Phase 3 — clearer failures, no silent data loss
+
+## What can make a working pipeline fail or change
+
+Some of these pipelines ran before but lost rows without saying so.
+
+1. **CSV files that are not plain tables now fail.** This covers uneven rows,
+   title lines, comment lines and stray quotes. Describe the file with the new
+   `skip`, `comment` and `delim` options. See "CSV files" in the README.
+2. **One-column text that contains `,`, `;`, `|` or a tab outside quotes now
+   fails.** Set `delim` to a character the file does not contain.
+3. **Only `"` is a quote character in CSV.** A file that quotes with `'` now
+   fails, or keeps the `'` as text.
+4. **Empty CSV and JSON files now fail.** A CSV with only a header and a JSON
+   file with `[]` still work.
+5. **Cut or corrupt `.gz` files now fail**, and so does a JSON array without its
+   closing bracket. A cut `.csv.zst` file can still load partly.
+6. **A CSV or JSON source can no longer be a directory.**
+7. **Options that do nothing are now rejected.** This covers any option on a JSON
+   or Parquet source, and any CSV option except the three above.
+8. **`data[1].csv` now reads the file with that name**, not `data1.csv`. The same
+   goes for `*` and `?`.
+9. **Postgres composite columns now arrive as `STRUCT`**, not as text.
+10. **`waddler hub` refuses to start when its port is in use.** Before, two hubs
+    could share a port, and clients got authentication errors.
+
+## Fixes
+
+11. **Postgres passwords no longer appear in errors.** A `postgresql://` password
+    with `@` or `/` must be percent-encoded, and the error now says so.
+12. **Several clients can append to a new hub table at once.** Before, some
+    failed with a write conflict. Stopping the hub during an append can still
+    leave part of a batch, so check the table before running it again.
+13. **A transform may end with a semicolon or a comment.** Two statements still
+    fail.
+14. **`validate` rejects an unsupported Parquet compression.** Before, only the
+    run failed, after the transform.
+15. **The "DuckDB is too old" message names the current driver.**
+
+## Removed
+
+16. **The old relay code and its two examples.** The command went earlier, but
+    `internal/relay` and `examples/relay_*.yml` were still in the repo. Use
+    `waddler hub`.
+
+## Development
+
+17. Every pull request now runs all tests. `AGENTS.md` lists the commands and
+    what the tests cover.

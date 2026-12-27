@@ -15,10 +15,11 @@ CGO_ENABLED=1 go test -count=1 ./...
 (cd examples && ../waddler run donor_report.yml)    # writes examples/output/
 ```
 
-A plain `go test` skips tests whose tools are missing. To run them all, as the
-pull request check does, install the Postgres client and server programs
-(`psql`, `initdb`, `pg_ctl`), start a Postgres you can create schemas in, and
-allow network access for DuckDB's quack extension:
+The tests need network access, because DuckDB downloads its postgres and quack
+extensions. A plain `go test` skips tests whose tools are missing. To run them
+all, as the pull request check does, install the Postgres client and server
+programs (`psql`, `initdb`, `pg_ctl`) and start a Postgres you can create schemas
+in:
 
 ```bash
 export WADDLER_TEST_POSTGRES_DSN="host=localhost port=5432 user=postgres dbname=postgres"
@@ -48,10 +49,11 @@ nothing: there are no tags, prebuilt binaries or deploys.
 
 | Surface | What the tests check | Can an agent check it alone? |
 |---|---|---|
-| CSV, JSON and Parquet files | Every value, read back without waddler | Yes |
-| Postgres source | Values, enums, schemas, connection forms, and that errors hide the password | Yes, with a local Postgres |
-| Quack source and output | Replace, append, wrong token, eight appends at once | Yes, with network access |
-| `waddler hub` | Data and token survive a restart, clean stop, token file mode | Yes, with network access |
-| `run`, `validate`, `sources` | Exit codes, messages, no output after a failure | Yes |
+| CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. CSV options. File names with `[`, `*` or `?` | Yes. No test covers a cut `.zst` file |
+| Transform | A semicolon or comment at the end, and that two statements fail | Yes |
+| Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
+| Quack source and output | Replace, append, wrong token, eight appends at once to an existing or a new table | Yes, with network access |
+| `waddler hub` | Data and token survive a restart, clean stop, token file mode, port in use. No test stops it during an append | Yes, with network access |
+| `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names | Yes |
 | `serve` | Rejects a missing or invalid schedule. No test waits for a scheduled run | Yes, by running it with `* * * * *` |
 | MotherDuck source and output | Output config only. No test connects | No, needs a real token |

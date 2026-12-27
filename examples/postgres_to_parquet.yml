@@ -6,7 +6,7 @@ description: |
 sources:
   - name: customers
     type: postgres
-    dsn: "host=localhost dbname=crm user=readonly password=secret"
+    dsn: ${CRM_DSN}
     table: customers
 
 transform: |
