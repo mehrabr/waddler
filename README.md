@@ -121,9 +121,7 @@ sources:
   outside quotes. Set `delim` to a character that the file does not contain.
 - Only `"` is a quote character. A `'` is read as text.
 - An empty file fails. A file with only a header loads with no rows.
-- A `.csv.gz` file that is cut off or corrupt fails.
-- A `.csv.zst` file that is cut off can still load, with only part of its rows.
-  Check the row count with a `validate` rule if this matters.
+- A `.csv.gz` or `.csv.zst` file that is cut off or corrupt fails.
 
 #### JSON files
 

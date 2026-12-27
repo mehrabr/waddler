@@ -132,8 +132,9 @@ Some of these pipelines ran before but lost rows without saying so.
    fails, or keeps the `'` as text.
 4. **Empty CSV and JSON files now fail.** A CSV with only a header and a JSON
    file with `[]` still work.
-5. **Cut or corrupt `.gz` files now fail**, and so does a JSON array without its
-   closing bracket. A cut `.csv.zst` file can still load partly.
+5. **Cut or corrupt `.gz` and `.zst` files now fail**, and so does a JSON array
+   without its closing bracket. An array followed by more values fails in a
+   `.zst` file too, as it already did in other JSON files.
 6. **A CSV or JSON source can no longer be a directory.**
 7. **Options that do nothing are now rejected.** This covers any option on a JSON
    or Parquet source, and any CSV option except the three above.

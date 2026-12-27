@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
 	"github.com/mehrabr/waddler/internal/secret"
@@ -58,7 +59,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	case s.Type == "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
 	case s.Type == "json":
-		err = checkJSON(eng, s.Path, path)
+		err = checkJSON(s.Path)
 	}
 	if err != nil {
 		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
@@ -119,7 +120,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		}
 	}
 
-	if _, _, err := readEnds(file); err != nil { // DuckDB loads part of a cut gzip file
+	if _, _, err := readEnds(file); err != nil { // DuckDB loads part of a cut .gz or .zst file
 		return "", err
 	}
 
@@ -184,15 +185,7 @@ func csvError(err error) error {
 
 // checkJSON fails on a blank file, and on an array without its closing bracket:
 // DuckDB loads one that is cut off after a comma.
-func checkJSON(eng *engine.Engine, file, path string) error {
-	if strings.HasSuffix(file, ".zst") { // only DuckDB can unpack it; as one value, a cut array fails
-		n, err := eng.ScalarInt64("SELECT count(*) FROM read_json_objects(" + path +
-			", format = 'unstructured', maximum_object_size = 1000000000)")
-		if err == nil && n == 0 {
-			err = errEmpty
-		}
-		return err
-	}
+func checkJSON(file string) error {
 	first, last, err := readEnds(file)
 	switch {
 	case err != nil:
@@ -205,8 +198,8 @@ func checkJSON(eng *engine.Engine, file, path string) error {
 	return nil
 }
 
-// readEnds reads a whole file, unpacking gzip, and returns its first and last
-// bytes that are not space, or 0. It fails if gzip data is cut off or corrupt.
+// readEnds reads a whole file, unpacking gzip and zstd, and returns its first and
+// last bytes that are not space, or 0. It fails if packed data is cut off or corrupt.
 func readEnds(file string) (first, last byte, err error) {
 	f, err := os.Open(file)
 	if err != nil {
@@ -219,6 +212,13 @@ func readEnds(file string) (first, last byte, err error) {
 		if r, err = gzip.NewReader(buffered); err != nil {
 			return 0, 0, fmt.Errorf("the gzip file is cut off or corrupt: %w", err)
 		}
+	} else if strings.HasSuffix(file, ".zst") {
+		z, err := zstd.NewReader(buffered, zstd.WithDecoderMaxWindow(128<<20)) // as in DuckDB
+		if err != nil {
+			return 0, 0, err
+		}
+		defer z.Close()
+		r = z
 	}
 	for buf := make([]byte, 1<<16); ; {
 		n, err := r.Read(buf)

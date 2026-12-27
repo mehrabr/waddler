@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
 	"github.com/mehrabr/waddler/internal/source"
@@ -185,20 +186,37 @@ func zipped(t *testing.T, content string) string {
 	return out.String()
 }
 
-func TestFile_DamagedGzip(t *testing.T) {
+func zstdPacked(t *testing.T, content string) string {
+	t.Helper()
+	w, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	return string(w.EncodeAll([]byte(content), nil))
+}
+
+func TestFile_DamagedPacked(t *testing.T) {
 	rows := "id,n\n"
 	for i := range 1000 {
 		rows += fmt.Sprintf("%d,%d\n", i, i*7919%1000)
 	}
-	whole := zipped(t, rows)
-	if got, err := readFile(t, "csv", "in.csv.gz", whole, nil); err != nil || strings.Count(got, " / ") != 999 {
-		t.Fatalf("whole file: %d separators, error %v", strings.Count(got, " / "), err)
-	}
-	corrupt := []byte(whole)
-	corrupt[len(corrupt)-6] ^= 1 // in the checksum
-	for name, content := range map[string]string{"cut": whole[:len(whole)*6/10], "corrupt": string(corrupt)} {
-		if _, err := readFile(t, "csv", "in.csv.gz", content, nil); err == nil || !strings.Contains(err.Error(), "cut off or corrupt") {
-			t.Errorf("%s: error = %v, want cut off or corrupt", name, err)
+	// Two frames, one after the other, as `cat a.zst b.zst` makes. The cut is in the second.
+	half := strings.Index(rows, "\n500,") + 1
+	for file, whole := range map[string]string{
+		"in.csv.gz":   zipped(t, rows),
+		"in.csv.zst":  zstdPacked(t, rows[:half]) + zstdPacked(t, rows[half:]),
+		"in.json.zst": zstdPacked(t, strings.Repeat("{\"id\":1}\n", 1000)),
+	} {
+		if got, err := readFile(t, strings.Split(file, ".")[1], file, whole, nil); err != nil || strings.Count(got, " / ") != 999 {
+			t.Fatalf("whole %s: %d separators, error %v", file, strings.Count(got, " / "), err)
+		}
+		corrupt := []byte(whole)
+		corrupt[len(corrupt)-1] ^= 1 // in the length for gzip, in the checksum for zstd
+		for name, content := range map[string]string{"cut": whole[:len(whole)*6/10], "corrupt": string(corrupt)} {
+			if _, err := readFile(t, strings.Split(file, ".")[1], file, content, nil); err == nil || !strings.Contains(err.Error(), "cut off or corrupt") {
+				t.Errorf("%s %s: error = %v, want cut off or corrupt", name, file, err)
+			}
 		}
 	}
 }
@@ -218,6 +236,7 @@ func TestJSON_Loads(t *testing.T) {
 		"array.json":   {"\n[{\"a\":1},\n{\"a\":2}]\n", "a: 1 / 2"},
 		"lines.json":   {"{\"a\":1}\n{\"a\":2}\n", "a: 1 / 2"},
 		"zip.json.gz":  {zipped(t, `[{"a":1},{"a":2}]`), "a: 1 / 2"},
+		"in.json.zst":  {zstdPacked(t, `[{"a":1},{"a":2}]`), "a: 1 / 2"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := readFile(t, "json", name, c.content, nil)
