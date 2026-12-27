@@ -160,6 +160,33 @@ func contactsTable() table {
 	}
 }
 
+func TestRun_UnevenCSVFailsWithoutOutput(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.csv")
+	_, err := runner.Run(&config.Pipeline{
+		Name:      t.Name(),
+		Sources:   []config.Source{{Name: "src", Type: "csv", Path: testdataPath("files/uneven.csv")}},
+		Transform: "SELECT * FROM src",
+		Output:    config.Output{Type: "csv", Path: out},
+	})
+	if err == nil {
+		t.Fatal("run succeeded, want an error")
+	}
+	for _, want := range []string{`"src"`, "uneven.csv", "more or fewer columns"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Errorf("output exists after a failed run (stat: %v)", err)
+	}
+}
+
+func TestRun_HeaderOnlyCSV(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out.csv")
+	runFile(t, "csv", testdataPath("files/header_only.csv"), "SELECT * FROM src", "csv", out, 0)
+	checkCSV(t, out, table{columns: []string{"id", "name"}})
+}
+
 // runFile runs a pipeline with one file source, named src.
 func runFile(t *testing.T, inType, in, transform, outType, out string, wantRows int64) {
 	t.Helper()

@@ -1,0 +1,280 @@
+package source_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mehrabr/waddler/internal/config"
+	"github.com/mehrabr/waddler/internal/engine"
+	"github.com/mehrabr/waddler/internal/source"
+)
+
+// readFile registers a file holding content as source "src" and returns its
+// columns and rows as text, such as "a,b: 1,x / 2,y". A null reads as NULL.
+func readFile(t *testing.T, kind, name, content string, options map[string]string) (string, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return readPath(t, kind, path, options)
+}
+
+func readPath(t *testing.T, kind, path string, options map[string]string) (string, error) {
+	t.Helper()
+	eng, err := engine.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := source.Register(eng, config.Source{Name: "src", Type: kind, Path: path, Options: options}); err != nil {
+		return "", err
+	}
+	columns, err := eng.ScalarString("SELECT string_agg(column_name, ',') FROM (DESCRIBE src)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := eng.ScalarString(`SELECT coalesce(string_agg(row, ' / '), '') FROM (
+		SELECT concat_ws(',', *COLUMNS(*)) AS row FROM (SELECT coalesce(COLUMNS(*)::VARCHAR, 'NULL') FROM src))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return columns + ": " + rows, nil
+}
+
+func TestCSV_Loads(t *testing.T) {
+	for name, c := range map[string]struct{ content, want string }{
+		"comma":                     {"a,b\n1,x\n2,y\n", "a,b: 1,x / 2,y"},
+		"semicolon, decimal commas": {"a;b\n1,5;x\n2,5;y\n", "a,b: 1,5,x / 2,5,y"},
+		"tab":                       {"a\tb\n1\tx\n2\ty\n", "a,b: 1,x / 2,y"},
+		"pipe":                      {"a|b\n1|x\n2|y\n", "a,b: 1,x / 2,y"},
+		"quoted newline":            {"a,b\n1,\"x\n\ny\"\n2,z\n", "a,b: 1,x\n\ny / 2,z"},
+		"quoted newline in CRLF":    {"a,b\r\n\"x\ny\",1\r\nz,2\r\n", "a,b: x\ny,1 / z,2"},
+		"CRLF":                      {"a,b\r\n1,x\r\n2,y\r\n", "a,b: 1,x / 2,y"},
+		"byte order mark":           {"\ufeffa,b\n1,x\n", "a,b: 1,x"},
+		"no header":                 {"1,x\n2,y\n3,z\n", "column0,column1: 1,x / 2,y / 3,z"},
+		"one column":                {"a\n1\n2\n", "a: 1 / 2"},
+		"one column, quoted header": {"\"name, full\"\nbob\nal\n", "name, full: bob / al"},
+		"trailing blank line":       {"a,b\n1,x\n\n", "a,b: 1,x"},
+		"leading blank lines":       {"\n\na,b\n1,x\n2,y\n", "a,b: 1,x / 2,y"},
+		"leading blank, one column": {"\na\n1\n2\n", "a: 1 / 2"},
+		"leading blank, CRLF":       {"\r\nname\r\nbob\r\nal\r\n", "name: bob / al"},
+		"header that starts with #": {"#id,name\n1,x\n2,y\n", "#id,name: 1,x / 2,y"},
+		"apostrophes":               {"id,note\n1,'tis the season\n2,the Joneses'\n3,z\n4,w\n", "id,note: 1,'tis the season / 2,the Joneses' / 3,z / 4,w"},
+		"single quotes stay":        {"a,b\n1,'x'\n2,'y'\n", "a,b: 1,'x' / 2,'y'"},
+		"backslash before a quote":  {"a,b\n1,\"say \\\"hi, x\\\"\"\n2,z\n", "a,b: 1,say \"hi, x\" / 2,z"},
+		"header only":               {"a,b\n", "a,b: "},
+		"values that start with #":  {"id,tag\n#1,x\n#2,y\n3,z\n", "id,tag: #1,x / #2,y / 3,z"},
+		"empty cells":               {"a,b\n,\n1,2\n", "a,b: NULL,NULL / 1,2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := readFile(t, "csv", "in.csv", c.content, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Errorf("got  %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFile_Fails(t *testing.T) {
+	const uneven, empty = "more or fewer columns", "the file is empty"
+	evenRows := "a,b\n" + strings.Repeat("1,2\n", 30000) // longer than the sniffer's sample
+	for name, c := range map[string]struct{ kind, content, want string }{
+		"short and long rows":       {"csv", "a,b\n1,2\n3\n4,5,6\n", uneven},
+		"short and long, semicolon": {"csv", "a;b\n1;2\n3\n4;5;6\n", uneven},
+		"short row":                 {"csv", "a,b\n1,2\n3\n", uneven},
+		"long row":                  {"csv", "a,b\n1,2\n3,4,5\n", uneven},
+		"short row, tab":            {"csv", "a\tb\n1\t2\n3\n", uneven},
+		"short row under a comment": {"csv", "# x\na,b\n1,2\n3\n", uneven},
+		"header too short":          {"csv", "a,b\n1,2,3\n4,5,6\n", uneven},
+		"header too long":           {"csv", "a,b,c\n1,2\n3,4\n", uneven},
+		"# rows, one uneven":        {"csv", "issue,title\n#101,crash\n#102,slow\n# 2 issues\n", "line 1 has"},
+		"# row is short":            {"csv", "channel,members\n#general,5\n#random\nops,3\n", "comment"},
+		"# header and a comment":    {"csv", "#id,name\n1,x\n# note\n2,y\n", "comment"},
+		"uneven, one-column header": {"csv", "a\n1,2\n3\n", "line 2 has"},
+		"uneven under a title":      {"csv", "My report\nid,name\n1,x\n2\n", "line 2 has"},
+		"one column with commas":    {"csv", "note\nhello, world\nplain\n", "set delim"},
+		"comment above the header":  {"csv", "# made by x\na,b\n1,x\n", "skip"},
+		"comma in single quotes":    {"csv", "a,b\n1,'x,y'\n2,z\n", uneven},
+		"title above the header":    {"csv", "My report\na,b\n1,x\n2,y\n", uneven},
+		"short row after sample":    {"csv", evenRows + "3\n", "Line: 30002"},
+		"long row after sample":     {"csv", evenRows + "3,4,5\n", "Line: 30002"},
+		"zero-byte CSV":             {"csv", "", empty},
+		"whitespace CSV":            {"csv", " \n\t\n\n", empty},
+		"byte order mark only":      {"csv", "\ufeff", empty},
+		"zero-byte JSON":            {"json", "", empty},
+		"cut JSON array":            {"json", `[{"a":1},{"a":2},`, "no closing ]"},
+		"cut JSON array, newlines":  {"json", "[\n{\"a\":1},\n{\"a\":2},\n", "no closing ]"},
+		"cut JSON array, large":     {"json", "[" + strings.Repeat("{\"a\":1},\n", 100000), "no closing ]"},
+		"whitespace JSON":           {"json", " \n\t\n\n", empty},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := readFile(t, c.kind, "in.dat", c.content, nil)
+			if err == nil {
+				t.Fatalf("loaded as %q, want an error", got)
+			}
+			for _, want := range []string{`source "src"`, "in.dat", c.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCSV_Options(t *testing.T) {
+	type options map[string]string
+	for name, c := range map[string]struct {
+		content string
+		options options
+		want    string // rows, or part of an error
+	}{
+		"skip a title":               {"My report\na,b\n1,x\n", options{"skip": "1"}, "a,b: 1,x"},
+		"skip a title and a blank":   {"My report\n\na,b\n1,x\n", options{"skip": "1"}, "a,b: 1,x"},
+		"skip, one column, CRLF":     {"T\r\nname\r\nbob\r\nal\r\n", options{"skip": "1"}, "name: bob / al"},
+		"skip leaves uneven rows":    {"T\na,b\n1,x\n2\n", options{"skip": "1"}, "line 2 has"},
+		"skip leaves nothing":        {"a,b\n1,x\n", options{"skip": "2"}, "no rows after skip"},
+		"comment":                    {"# x\na,b\n1,x\n# note\n2,y\n", options{"comment": "#"}, "a,b: 1,x / 2,y"},
+		"skip and comment":           {"T\n# x\n\n# y\na,b\n1,x\n", options{"skip": "1", "comment": "#"}, "a,b: 1,x"},
+		"comment and quotes":         {"# x\na;b\n1;\"p;\"\"q\"\"\"\n", options{"comment": "#"}, `a,b: 1,p;"q"`},
+		"comment, one quoted column": {"# x\nnote\n\"l1\nl2, z\"\nend\n", options{"comment": "#"}, "note: l1\nl2, z / end"},
+		"delim":                      {"a^b\n1^x\n", options{"delim": "^"}, "a,b: 1,x"},
+		"delim that is a quote":      {"a'b\n1'x\n", options{"delim": "'"}, "a,b: 1,x"},
+		"delim for one column":       {"note\nhello, world\nplain\n", options{"delim": `\t`}, "note: hello, world / plain"},
+		"delim with uneven rows":     {"a\n1,2\n3\n", options{"delim": ","}, "more or fewer columns"},
+		"skip is not a number":       {"a\n1\n", options{"skip": "one"}, "option skip"},
+		"skip is negative":           {"a\n1\n", options{"skip": "-1"}, "option skip"},
+		"comment is too long":        {"a\n1\n", options{"comment": "//"}, "option comment"},
+		"comment is empty":           {"a\n1\n", options{"comment": ""}, "option comment"},
+		"delim is too long":          {"a\n1\n", options{"delim": "||"}, "option delim"},
+		"comment is NUL":             {"a\n1\n", options{"comment": "\x00"}, "option comment"},
+		"delim is NUL":               {"a\n1\n", options{"delim": "\x00"}, "option delim"},
+		"unknown option is named":    {"a\n1\n", options{"header": "true"}, `unknown csv option "header"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := readFile(t, "csv", "in.csv", c.content, c.options)
+			if err != nil {
+				got = err.Error()
+			}
+			if got != c.want && (err == nil || !strings.Contains(got, c.want)) {
+				t.Errorf("got  %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+func zipped(t *testing.T, content string) string {
+	t.Helper()
+	var out bytes.Buffer
+	w := gzip.NewWriter(&out)
+	if _, err := w.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.String()
+}
+
+func TestFile_DamagedGzip(t *testing.T) {
+	rows := "id,n\n"
+	for i := range 1000 {
+		rows += fmt.Sprintf("%d,%d\n", i, i*7919%1000)
+	}
+	whole := zipped(t, rows)
+	if got, err := readFile(t, "csv", "in.csv.gz", whole, nil); err != nil || strings.Count(got, " / ") != 999 {
+		t.Fatalf("whole file: %d separators, error %v", strings.Count(got, " / "), err)
+	}
+	corrupt := []byte(whole)
+	corrupt[len(corrupt)-6] ^= 1 // in the checksum
+	for name, content := range map[string]string{"cut": whole[:len(whole)*6/10], "corrupt": string(corrupt)} {
+		if _, err := readFile(t, "csv", "in.csv.gz", content, nil); err == nil || !strings.Contains(err.Error(), "cut off or corrupt") {
+			t.Errorf("%s: error = %v, want cut off or corrupt", name, err)
+		}
+	}
+}
+
+func TestFile_OptionsAreForCSV(t *testing.T) {
+	for _, kind := range []string{"json", "parquet"} {
+		_, err := readFile(t, kind, "in."+kind, "{}", map[string]string{"skip": "1"})
+		if err == nil || !strings.Contains(err.Error(), `option "skip" is not supported for `+kind) {
+			t.Errorf("%s: error = %v, want one that names the option", kind, err)
+		}
+	}
+}
+
+func TestJSON_Loads(t *testing.T) {
+	for name, c := range map[string]struct{ content, want string }{
+		"no rows.json": {"[]\n", "json: "},
+		"array.json":   {"\n[{\"a\":1},\n{\"a\":2}]\n", "a: 1 / 2"},
+		"lines.json":   {"{\"a\":1}\n{\"a\":2}\n", "a: 1 / 2"},
+		"zip.json.gz":  {zipped(t, `[{"a":1},{"a":2}]`), "a: 1 / 2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := readFile(t, "json", name, c.content, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestFile_Directory(t *testing.T) {
+	for _, kind := range []string{"csv", "json"} {
+		_, err := readPath(t, kind, t.TempDir(), nil)
+		if err == nil || !strings.Contains(err.Error(), "directory") {
+			t.Errorf("%s: error = %v, want one about a directory", kind, err)
+		}
+	}
+}
+
+// Each name is also a DuckDB pattern that matches the decoy next to it.
+func TestFile_NameIsNotAPattern(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for name, decoy := range map[string]string{
+		"data[1]": "data1", "data*": "data2", "data?": "data3", "[x]*?/in": "x_y/in", `a\b[1]`: "a/b1", `a\*?`: "a/bc",
+	} {
+		for _, kind := range []string{"csv", "json", "parquet"} {
+			t.Run(kind+" "+strings.ReplaceAll(name, "/", "_"), func(t *testing.T) {
+				dir := t.TempDir()
+				for file, value := range map[string]string{name: "right", decoy: "wrong"} {
+					path := filepath.Join(dir, file+"."+kind)
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					// Written under a plain name first, so only waddler handles the odd one.
+					plain := filepath.Join(dir, "plain")
+					if _, err := db.Exec("COPY (SELECT '" + value + "' AS n) TO '" + plain + "' (FORMAT " + kind + ")"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(plain, path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := readPath(t, kind, filepath.Join(dir, name+"."+kind), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != "n: right" {
+					t.Errorf("got %q, want %q", got, "n: right")
+				}
+			})
+		}
+	}
+}

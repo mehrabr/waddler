@@ -1,11 +1,16 @@
 package source
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/mehrabr/waddler/internal/config"
@@ -35,15 +40,202 @@ func Register(eng *engine.Engine, s config.Source) error {
 }
 
 func registerFile(eng *engine.Engine, s config.Source, fn string) error {
-	if _, err := os.Stat(s.Path); os.IsNotExist(err) {
+	info, err := os.Stat(s.Path)
+	if os.IsNotExist(err) {
 		return fmt.Errorf("source %q: file not found: %s", s.Name, s.Path)
 	}
-	// Path is quoted as a literal so spaces / quotes in the path are safe.
-	sql := fmt.Sprintf("SELECT * FROM %s(%s)", fn, sqlutil.QuoteLiteral(s.Path))
-	if err := eng.CreateView(s.Name, sql); err != nil {
+	// The path is quoted as a literal so spaces / quotes in the path are safe.
+	path := sqlutil.QuoteLiteral(escapeGlob(s.Path))
+	args := path
+	for key := range s.Options {
+		if s.Type != "csv" {
+			return fmt.Errorf("source %q: option %q is not supported for %s", s.Name, key, s.Type)
+		}
+	}
+	switch {
+	case s.Type != "parquet" && err == nil && info.IsDir():
+		err = errors.New("this is a directory; name one file")
+	case s.Type == "csv":
+		args, err = checkCSV(eng, s.Path, path, s.Options)
+	case s.Type == "json":
+		err = checkJSON(eng, s.Path, path)
+	}
+	if err != nil {
+		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
+	}
+	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// escapeGlob makes DuckDB read data[1].csv as a name, not as a pattern. In a
+// pattern a backslash splits folders, so [[-]], the range [ to ], stands for it.
+func escapeGlob(path string) string {
+	if !strings.ContainsAny(path, "[*?") {
+		return path
+	}
+	return strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]", `\`, "[[-]]").Replace(path)
+}
+
+var (
+	errEmpty = errors.New("the file is empty")
+	csvLine  = regexp.MustCompile(`CSV Error on Line: (\d+)`)
+)
+
+const csvHint = "fix stray quotes and rows with more or fewer columns than the others, or describe the file under options: " +
+	`skip (number of lines above the header), comment (such as "#"), delim (such as ";")`
+
+// checkCSV returns the read_csv_auto arguments for path. Left to itself, DuckDB
+// does not fail on uneven rows: it skips lines until the rest is even, or reads
+// each line as one column. So skip and comment are always set here, and a file
+// that loads as one column must not have a delimiter outside quotes. The quote is
+// set too: DuckDB may take apostrophes for quotes and join rows between them.
+func checkCSV(eng *engine.Engine, file, path string, options map[string]string) (string, error) {
+	skip, comment, delims, delimArg := 0, "", []string{",", ";", "|", "\t"}, ""
+	for key, value := range options {
+		switch key {
+		case "skip":
+			n, err := strconv.Atoi(value)
+			if err != nil || n < 0 {
+				return "", fmt.Errorf("option skip must be a number of lines, not %q", value)
+			}
+			skip = n
+		case "comment":
+			if len(value) != 1 || strings.Contains(" \t\r\n\"\x00", value) {
+				return "", fmt.Errorf(`option comment must be one character in quotes, such as "#", not %q`, value)
+			}
+			comment = value
+		case "delim":
+			if value == `\t` {
+				value = "\t"
+			}
+			if len(value) != 1 || strings.Contains("\r\n\"\x00", value) {
+				return "", fmt.Errorf(`option delim must be one character or \t, not %q`, value)
+			}
+			delims, delimArg = []string{value}, ", delim = "+sqlutil.QuoteLiteral(value)
+		default:
+			return "", fmt.Errorf("unknown csv option %q (valid: skip, comment, delim)", key)
+		}
+	}
+
+	if _, _, err := readEnds(file); err != nil { // DuckDB loads part of a cut gzip file
+		return "", err
+	}
+
+	// Find the first row, to skip blank lines above it too. DuckDB does not
+	// count comments in skip, so neither does above.
+	comment = sqlutil.QuoteLiteral(comment)
+	isRow := fmt.Sprintf("(%s = '' OR NOT starts_with(coalesce(line, ''), %s))", comment, comment)
+	above, err := eng.ScalarInt64(fmt.Sprintf(`SELECT coalesce((SELECT rows - 1 FROM (
+		SELECT line, row_number() OVER () AS n, count(*) FILTER (WHERE %s) OVER (ROWS UNBOUNDED PRECEDING) AS rows
+		FROM read_csv(%s, auto_detect = false, columns = {'line': 'VARCHAR'}, delim = '%s', quote = '', escape = '',
+			comment = '', header = false, strict_mode = false)
+	) WHERE n > %d AND regexp_matches(line, '\S') AND %s LIMIT 1), -1)`, isRow, path, "\x1f", skip, isRow))
+	if err != nil {
+		return "", csvError(err)
+	}
+	if above < 0 && len(options) > 0 {
+		return "", errors.New("the file has no rows after skip and comment")
+	}
+	if above < 0 {
+		return "", errEmpty
+	}
+	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, comment)
+	args := fixed + delimArg
+
+	// If the file loads as one column, these are the settings DuckDB detected.
+	detected, err := eng.ScalarString(`SELECT CASE WHEN len(Columns) > 1 THEN '' ELSE
+		', escape = ''' || replace(replace(Escape, '(empty)', ''), '''', '''''') || '''' ||
+		if(NewLineDelimiter = '\r\n', ', new_line = ''\r\n''', '') END FROM sniff_csv(` + args + ")")
+	if err != nil {
+		return "", csvError(err)
+	}
+	if detected != "" {
+		for _, delim := range delims {
+			_, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + fixed + detected + ", delim = " + sqlutil.QuoteLiteral(delim) +
+				", auto_detect = false, header = false, columns = {'line': 'VARCHAR'})")
+			if err != nil {
+				line := csvLine.FindStringSubmatch(err.Error())
+				if line == nil {
+					return "", csvError(err)
+				}
+				return "", fmt.Errorf("the file loads as one column, but line %s has %q: %s; "+
+					"if it is one column, set delim to a character it does not have", line[1], delim, csvHint)
+			}
+		}
+		// Without new_line, DuckDB can lose the first row of a CRLF file with one column.
+		args = fixed + delimArg + detected
+	}
+	// The sniffer reads only the start of the file. Counting checks every row.
+	if _, err := eng.ScalarInt64("SELECT count(*) FROM read_csv_auto(" + args + ")"); err != nil {
+		return "", csvError(err)
+	}
+	return args, nil
+}
+
+// csvError swaps DuckDB's list of settings, which a pipeline cannot use, for those it can.
+func csvError(err error) error {
+	reason, _, _ := strings.Cut(err.Error(), "\nThe search space")
+	reason, _, _ = strings.Cut(reason, "\nPossible")
+	reason, _, _ = strings.Cut(reason, "\n\nLINE 1")
+	return fmt.Errorf("%s\n%s", reason, csvHint)
+}
+
+// checkJSON fails on a blank file, and on an array without its closing bracket:
+// DuckDB loads one that is cut off after a comma.
+func checkJSON(eng *engine.Engine, file, path string) error {
+	if strings.HasSuffix(file, ".zst") { // only DuckDB can unpack it; as one value, a cut array fails
+		n, err := eng.ScalarInt64("SELECT count(*) FROM read_json_objects(" + path +
+			", format = 'unstructured', maximum_object_size = 1000000000)")
+		if err == nil && n == 0 {
+			err = errEmpty
+		}
+		return err
+	}
+	first, last, err := readEnds(file)
+	switch {
+	case err != nil:
+		return err
+	case first == 0:
+		return errEmpty
+	case first == '[' && last != ']':
+		return errors.New("the JSON array has no closing ]; the file may be cut off")
+	}
+	return nil
+}
+
+// readEnds reads a whole file, unpacking gzip, and returns its first and last
+// bytes that are not space, or 0. It fails if gzip data is cut off or corrupt.
+func readEnds(file string) (first, last byte, err error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	buffered := bufio.NewReader(f)
+	var r io.Reader = buffered
+	if magic, _ := buffered.Peek(2); string(magic) == "\x1f\x8b" {
+		if r, err = gzip.NewReader(buffered); err != nil {
+			return 0, 0, fmt.Errorf("the gzip file is cut off or corrupt: %w", err)
+		}
+	}
+	for buf := make([]byte, 1<<16); ; {
+		n, err := r.Read(buf)
+		text := bytes.TrimSpace(bytes.TrimPrefix(buf[:n], []byte("\ufeff")))
+		if len(text) > 0 {
+			if first == 0 {
+				first = text[0]
+			}
+			last = text[len(text)-1]
+		}
+		if err == io.EOF {
+			return first, last, nil
+		}
+		if err != nil {
+			return 0, 0, fmt.Errorf("the file is cut off or corrupt: %w", err)
+		}
+	}
 }
 
 // registerPostgres reads a Postgres table through ATTACH alias "pg_<source.name>".
