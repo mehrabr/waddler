@@ -2,8 +2,10 @@ package loader
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
@@ -21,17 +23,56 @@ func Write(eng *engine.Engine, p *config.Pipeline, resultSQL string) (string, er
 		if err := ensureDir(out.Path); err != nil {
 			return "", err
 		}
-		return out.Path, eng.ExportParquet(resultSQL, out.Path, out.Compression)
+		return out.Path, replaceFile(out.Path, func(path string) error {
+			return eng.ExportParquet(resultSQL, path, out.Compression)
+		})
 	case "csv":
 		if err := ensureDir(out.Path); err != nil {
 			return "", err
 		}
-		return out.Path, eng.ExportCSV(resultSQL, out.Path)
+		return out.Path, replaceFile(out.Path, func(path string) error {
+			return eng.ExportCSV(resultSQL, path, csvCompression(out.Path))
+		})
 	case "motherduck":
 		return writeMotherDuck(eng, out, resultSQL)
 	default:
 		return "", fmt.Errorf("unknown output type %q", out.Type)
 	}
+}
+
+// replaceFile lets write fill a new file beside path, then renames it to path.
+// So path never holds part of a result, even if waddler is killed or two runs
+// write at once. The new file's name ends in .tmp, so *.csv does not match it.
+func replaceFile(path string, write func(path string) error) error {
+	if strings.Contains(path, "://") {
+		return write(path) // DuckDB writes to s3:// and the like, which cannot be renamed here
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real // keep a link, and replace the file that it names
+	}
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return write(path) // such as /dev/stdout
+	}
+	tmp := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
+	defer os.Remove(tmp) // does nothing after the rename
+	if err := write(tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("loader: %w", err)
+	}
+	return nil
+}
+
+// csvCompression follows the file name, as DuckDB does.
+func csvCompression(path string) string {
+	switch filepath.Ext(path) {
+	case ".gz":
+		return "gzip"
+	case ".zst":
+		return "zstd"
+	}
+	return "none"
 }
 
 func ensureDir(path string) error {

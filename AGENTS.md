@@ -61,6 +61,6 @@ CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 | CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. File names with `[`, `*` or `?` | Yes |
 | Transform | A semicolon or comment at the end, and that two statements fail | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
-| `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names | Yes |
+| `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names, misspelled keys, and that a killed run leaves no partial output | Yes |
 | `serve` | Rejects a missing or invalid schedule. No test waits for a scheduled run | Yes, by running it with `* * * * *` |
 | MotherDuck source and output | Output config, and replace and append against a local database. No test connects | No, needs a real token |
