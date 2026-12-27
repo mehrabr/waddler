@@ -33,6 +33,16 @@ grep -e '^FAIL' -e '--- SKIP' /tmp/waddler-test.log    # should print nothing
 request and each push to `main`. A skipped test fails it. Merging releases
 nothing: there are no tags, prebuilt binaries or deploys.
 
+A second job runs `govulncheck` with the latest stable Go. It fails when waddler
+can reach a known vulnerability in a Go dependency or the Go standard library,
+even if the pull request did not cause it. The usual fix is to upgrade that
+dependency. It does not scan the DuckDB engine or the extensions DuckDB
+downloads, because they are not written in Go. To run it locally:
+
+```bash
+CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+```
+
 ## Rules
 
 - Never print a password, token or DSN, in errors or in logs. DuckDB errors can

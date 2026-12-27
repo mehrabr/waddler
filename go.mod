@@ -4,7 +4,7 @@ go 1.25
 
 require (
 	github.com/duckdb/duckdb-go/v2 v2.10503.0
-	github.com/klauspost/compress v1.18.3
+	github.com/klauspost/compress v1.20.2
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.8.1
 	gopkg.in/yaml.v3 v3.0.1
