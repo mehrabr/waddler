@@ -68,7 +68,8 @@ func writeMotherDuck(eng *engine.Engine, out config.Output, resultSQL string) (s
 	}
 
 	target := sqlutil.QuoteIdent(alias) + "." + sqlutil.QuoteIdent(out.Table)
-	if err := writeTo(eng, target, out.Mode, resultSQL); err != nil {
+	insert := func(insertSQL string) error { return eng.Exec(insertSQL) }
+	if err := writeTo(eng, insert, target, out.Mode, resultSQL); err != nil {
 		return "", fmt.Errorf("loader: motherduck: %w", err)
 	}
 	return fmt.Sprintf("motherduck:%s.%s", dbName, out.Table), nil
@@ -103,7 +104,8 @@ func writeQuack(eng *engine.Engine, out config.Output, resultSQL string) (string
 		return "", fmt.Errorf("loader: attach quack hub (check url and token): %w", err)
 	}
 	target := sqlutil.QuoteIdent(alias) + ".main." + sqlutil.QuoteIdent(out.Table)
-	if err := writeTo(eng, target, out.Mode, resultSQL); err != nil {
+	insert := func(insertSQL string) error { return insertWhole(eng, sqlutil.QuoteIdent(alias), insertSQL) }
+	if err := writeTo(eng, insert, target, out.Mode, resultSQL); err != nil {
 		return "", fmt.Errorf("loader: quack: %w", err)
 	}
 	return fmt.Sprintf("%s/%s", out.URL, out.Table), nil
@@ -116,8 +118,8 @@ type execer interface {
 
 // writeTo writes resultSQL into an attached target table, in replace (default)
 // or append mode. The result is wrapped in a subquery so a transform ending in
-// ORDER BY / GROUP BY stays valid.
-func writeTo(eng execer, target, mode, resultSQL string) error {
+// ORDER BY / GROUP BY stays valid. insert runs the INSERT of an append.
+func writeTo(eng execer, insert func(string) error, target, mode, resultSQL string) error {
 	if mode == "append" {
 		ensureSQL := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s AS SELECT * FROM (%s) AS _src WHERE 1=0", target, resultSQL)
 		if err := createWithRetry(eng, ensureSQL); err != nil {
@@ -125,7 +127,7 @@ func writeTo(eng execer, target, mode, resultSQL string) error {
 		}
 		// Never retried: rows may have been written even if this fails.
 		insertSQL := fmt.Sprintf("INSERT INTO %s BY NAME SELECT * FROM (%s) AS _src", target, resultSQL)
-		if err := eng.Exec(insertSQL); err != nil {
+		if err := insert(insertSQL); err != nil {
 			return fmt.Errorf("append: %w", err)
 		}
 		return nil
@@ -133,6 +135,31 @@ func writeTo(eng execer, target, mode, resultSQL string) error {
 	replaceSQL := fmt.Sprintf("CREATE OR REPLACE TABLE %s AS %s", target, resultSQL)
 	if err := eng.Exec(replaceSQL); err != nil {
 		return fmt.Errorf("write: %w", err)
+	}
+	return nil
+}
+
+// insertWhole runs an INSERT into an attached hub so that all rows land or none.
+// Quack commits a long INSERT in blocks as they arrive, even inside a local
+// transaction, so the transaction is opened on the hub. Its rows stay invisible
+// if this process dies, but the hub keeps it open until it restarts. CREATE OR
+// REPLACE needs none of this: Quack runs it in such a transaction already.
+func insertWhole(eng execer, hub, insertSQL string) error {
+	onHub := func(sql string) error { return eng.Exec("CALL " + hub + ".query('" + sql + "')") }
+	if err := onHub("BEGIN TRANSACTION"); err != nil {
+		return err
+	}
+	if err := eng.Exec(insertSQL); err != nil {
+		_ = onHub("ROLLBACK") // fails if the hub is gone, and the transaction with it
+		return fmt.Errorf("no rows were added: %w", err)
+	}
+	err := onHub("COMMIT")
+	if err != nil && strings.Contains(err.Error(), "Failed to commit") { // such as when the table was replaced meanwhile
+		return fmt.Errorf("no rows were added: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("the hub did not confirm the batch, so either all of its rows were added or none; "+
+			"check the table before running this again: %w", err)
 	}
 	return nil
 }

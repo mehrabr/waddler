@@ -54,8 +54,36 @@ func TestWriteTo_RetriesOnlyCreateConflicts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := &fakeDB{errs: tc.errs}
-			if err := writeTo(db, "t", tc.mode, "SELECT 1"); !errors.Is(err, tc.want) {
+			insert := func(sql string) error { return db.Exec(sql) }
+			if err := writeTo(db, insert, "t", tc.mode, "SELECT 1"); !errors.Is(err, tc.want) {
 				t.Errorf("got error %v, want %v", err, tc.want)
+			}
+			if !reflect.DeepEqual(db.ran, tc.ran) {
+				t.Errorf("ran %v, want %v", db.ran, tc.ran)
+			}
+		})
+	}
+}
+
+func TestInsertWhole(t *testing.T) {
+	fail := errors.New("connection lost")
+	for name, tc := range map[string]struct {
+		errs []error
+		ran  []string
+		want string
+	}{
+		"works":        {nil, []string{"CALL", "INSERT", "CALL"}, ""},
+		"begin fails":  {[]error{fail}, []string{"CALL"}, "connection lost"},
+		"insert fails": {[]error{nil, fail}, []string{"CALL", "INSERT", "CALL"}, "no rows were added: connection lost"},
+		"commit is refused": {[]error{nil, nil, errors.New("Failed to commit: Transaction conflict")},
+			[]string{"CALL", "INSERT", "CALL"}, "no rows were added: Failed to commit"},
+		"commit fails": {[]error{nil, nil, fail}, []string{"CALL", "INSERT", "CALL"}, "either all of its rows were added or none"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &fakeDB{errs: tc.errs}
+			err := insertWhole(db, "hub", "INSERT INTO t")
+			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got error %v, want %q", err, tc.want)
 			}
 			if !reflect.DeepEqual(db.ran, tc.ran) {
 				t.Errorf("ran %v, want %v", db.ran, tc.ran)

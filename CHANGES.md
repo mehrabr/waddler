@@ -149,21 +149,22 @@ Some of these pipelines ran before but lost rows without saying so.
 11. **Postgres passwords no longer appear in errors.** A `postgresql://` password
     with `@` or `/` must be percent-encoded, and the error now says so.
 12. **Several clients can append to a new hub table at once.** Before, some
-    failed with a write conflict. Stopping the hub during an append can still
-    leave part of a batch, so check the table before running it again.
-13. **A transform may end with a semicolon or a comment.** Two statements still
+    failed with a write conflict.
+13. **An append to a hub adds all of its rows or none.** Before, stopping the hub
+    or the client halfway left part of the batch in the table.
+14. **A transform may end with a semicolon or a comment.** Two statements still
     fail.
-14. **`validate` rejects an unsupported Parquet compression.** Before, only the
+15. **`validate` rejects an unsupported Parquet compression.** Before, only the
     run failed, after the transform.
-15. **The "DuckDB is too old" message names the current driver.**
+16. **The "DuckDB is too old" message names the current driver.**
 
 ## Removed
 
-16. **The old relay code and its two examples.** The command went earlier, but
+17. **The old relay code and its two examples.** The command went earlier, but
     `internal/relay` and `examples/relay_*.yml` were still in the repo. Use
     `waddler hub`.
 
 ## Development
 
-17. Every pull request now runs all tests. `AGENTS.md` lists the commands and
+18. Every pull request now runs all tests. `AGENTS.md` lists the commands and
     what the tests cover.
