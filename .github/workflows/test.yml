@@ -51,3 +51,18 @@ jobs:
             echo "::error::Every test must run here. The skipped tests are listed above."
             exit 1
           fi
+
+  vulnerabilities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable # the scan also covers the Go standard library
+      - name: Scan Go code and dependencies for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
