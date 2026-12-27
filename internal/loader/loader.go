@@ -2,8 +2,11 @@ package loader
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
@@ -106,15 +109,21 @@ func writeQuack(eng *engine.Engine, out config.Output, resultSQL string) (string
 	return fmt.Sprintf("%s/%s", out.URL, out.Table), nil
 }
 
+// execer is the part of *engine.Engine that writeTo needs.
+type execer interface {
+	Exec(query string, args ...any) error
+}
+
 // writeTo writes resultSQL into an attached target table, in replace (default)
 // or append mode. The result is wrapped in a subquery so a transform ending in
 // ORDER BY / GROUP BY stays valid.
-func writeTo(eng *engine.Engine, target, mode, resultSQL string) error {
+func writeTo(eng execer, target, mode, resultSQL string) error {
 	if mode == "append" {
 		ensureSQL := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s AS SELECT * FROM (%s) AS _src WHERE 1=0", target, resultSQL)
-		if err := eng.Exec(ensureSQL); err != nil {
+		if err := createWithRetry(eng, ensureSQL); err != nil {
 			return fmt.Errorf("ensure table: %w", err)
 		}
+		// Never retried: rows may have been written even if this fails.
 		insertSQL := fmt.Sprintf("INSERT INTO %s BY NAME SELECT * FROM (%s) AS _src", target, resultSQL)
 		if err := eng.Exec(insertSQL); err != nil {
 			return fmt.Errorf("append: %w", err)
@@ -126,6 +135,23 @@ func writeTo(eng *engine.Engine, target, mode, resultSQL string) error {
 		return fmt.Errorf("write: %w", err)
 	}
 	return nil
+}
+
+const createAttempts = 10
+
+// createWithRetry runs a CREATE TABLE IF NOT EXISTS that copies no rows. When
+// several clients create the same table at once, DuckDB fails all but one with
+// a conflict; trying again finds the table once the winner has committed.
+func createWithRetry(eng execer, createSQL string) error {
+	for attempt := 1; ; attempt++ {
+		err := eng.Exec(createSQL)
+		if err == nil || attempt == createAttempts ||
+			!strings.Contains(err.Error(), "write-write conflict on create") {
+			return err
+		}
+		// Wait longer each time, by a random amount so clients spread out.
+		time.Sleep(time.Duration(attempt) * (10 + rand.N[time.Duration](40)) * time.Millisecond)
+	}
 }
 
 func motherduckToken(field string) (string, error) {

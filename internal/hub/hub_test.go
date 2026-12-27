@@ -108,6 +108,12 @@ func freePort(t *testing.T) int {
 // connections. The hub is stopped when the test ends, however it ends.
 func startHub(t *testing.T, dir string, port int) *hubProc {
 	t.Helper()
+	return startHubOn(t, dir, "localhost", port)
+}
+
+// startHubOn is startHub for a host that localhost can reach.
+func startHubOn(t *testing.T, dir, host string, port int) *hubProc {
+	t.Helper()
 	if err := trackInputs(); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +135,7 @@ func startHub(t *testing.T, dir string, port int) *hubProc {
 
 	h.cmd = exec.CommandContext(ctx, waddlerBin, "hub",
 		"--db", h.path("hub.duckdb"),
-		"--listen", fmt.Sprintf("localhost:%d", port),
+		"--listen", fmt.Sprintf("%s:%d", host, port),
 		"--token-file", h.path("hub.token"))
 	h.cmd.Stdout, h.cmd.Stderr = logFile, logFile
 	if err := h.cmd.Start(); err != nil {
@@ -423,38 +429,52 @@ func TestHub(t *testing.T) {
 	})
 
 	t.Run("eight appends at once all land", func(t *testing.T) {
-		const writers = 8
-		// The table exists first: this is about concurrent appends, not about
-		// clients racing to create the table.
 		h.mustPush(t, "busy", "replace", "id,name\n10,seed\n")
-		want := []string{`{"id":10,"name":"seed"}`}
-
-		outs, errs := make([]string, writers), make([]error, writers)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for i := range writers {
-			a, b := 11+2*i, 12+2*i
-			want = append(want,
-				fmt.Sprintf(`{"id":%d,"name":"w%d"}`, a, i),
-				fmt.Sprintf(`{"id":%d,"name":"w%d"}`, b, i))
-			dir := t.TempDir()
-			rows := fmt.Sprintf("id,name\n%d,w%d\n%d,w%d\n", a, i, b, i)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				outs[i], errs[i] = h.push(dir, h.token, "busy", "append", rows)
-			}()
-		}
-		close(start)
-		wg.Wait()
-		for i, err := range errs {
-			if err != nil {
-				t.Errorf("writer %d: %v\n%s", i, err, outs[i])
-			}
-		}
+		want := append([]string{`{"id":10,"name":"seed"}`}, h.appendAtOnce(t, "busy")...)
 		h.expectRows(t, "busy", want...)
 	})
+
+	// Every client finds the table missing, so they race to create it.
+	t.Run("eight appends at once to a new table all land", func(t *testing.T) {
+		for round := 1; round <= 10; round++ {
+			table := fmt.Sprintf("fresh_%d", round)
+			h.expectRows(t, table, h.appendAtOnce(t, table)...)
+			t.Logf("round %d: all 16 rows landed once", round)
+		}
+	})
+}
+
+// appendAtOnce starts eight clients together, each appending two rows, and
+// returns the rows they should have added.
+func (h *hubProc) appendAtOnce(t *testing.T, table string) []string {
+	t.Helper()
+	const writers = 8
+	var want []string
+	outs, errs := make([]string, writers), make([]error, writers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range writers {
+		a, b := 11+2*i, 12+2*i
+		want = append(want,
+			fmt.Sprintf(`{"id":%d,"name":"w%d"}`, a, i),
+			fmt.Sprintf(`{"id":%d,"name":"w%d"}`, b, i))
+		dir := t.TempDir()
+		rows := fmt.Sprintf("id,name\n%d,w%d\n%d,w%d\n", a, i, b, i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			outs[i], errs[i] = h.push(dir, h.token, table, "append", rows)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("%s, writer %d: %v\n%s", table, i, err, outs[i])
+		}
+	}
+	return want
 }
 
 func TestHub_DataSurvivesRestart(t *testing.T) {
@@ -463,6 +483,13 @@ func TestHub_DataSurvivesRestart(t *testing.T) {
 	first := startHub(t, dir, port)
 	first.expectPrivateTokenFile(t)
 	first.mustPush(t, "kept", "append", twoDonors)
+	// A client that is still connected when the hub stops keeps the port busy
+	// for a while. That must not block the restart.
+	client, err := net.Dial("tcp", fmt.Sprintf("localhost:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
 	first.stop(t)
 	if c, err := net.DialTimeout("tcp", fmt.Sprintf("localhost:%d", port), time.Second); err == nil {
 		c.Close()
@@ -500,4 +527,164 @@ func TestHub_GeneratedTokensDiffer(t *testing.T) {
 	if a.token == b.token {
 		t.Error("two hubs generated the same token")
 	}
+}
+
+// The extension download goes to a proxy that never answers, which holds the hub
+// in its startup until the signal arrives.
+func TestHub_StopsDuringStartup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping: Windows has no SIGTERM")
+	}
+	if err := trackInputs(); err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	downloading := make(chan struct{})
+	go func() {
+		if conn, err := proxy.Accept(); err == nil {
+			defer conn.Close()
+			close(downloading)
+			<-t.Context().Done()
+		}
+	}()
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+	defer cancel()
+	var out strings.Builder
+	cmd := exec.CommandContext(ctx, waddlerBin, "hub",
+		"--db", filepath.Join(dir, "hub.duckdb"),
+		"--listen", fmt.Sprintf("localhost:%d", freePort(t)),
+		"--token-file", filepath.Join(dir, "hub.token"))
+	cmd.Stdout, cmd.Stderr = &out, &out
+	// An empty home has no extension yet.
+	cmd.Env = append(os.Environ(), "HOME="+dir, "HTTP_PROXY=http://"+proxy.Addr().String())
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	select {
+	case <-downloading:
+	case err := <-exited:
+		t.Fatalf("hub exited before it was stopped: %v\n%s", err, out.String())
+	}
+	signaled := time.Now()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-exited; err != nil {
+		t.Fatalf("hub did not shut down cleanly on SIGTERM: %v\n%s", err, out.String())
+	}
+	if took := time.Since(signaled); took > 5*time.Second {
+		t.Errorf("hub took %s to stop", took)
+	}
+}
+
+func TestHub_PortInUse(t *testing.T) {
+	lan := lanIP()
+	for _, tc := range []struct{ name, running, second string }{
+		{"same address", "localhost", "localhost"},
+		{"all interfaces, then localhost", "0.0.0.0", "localhost"},
+		{"localhost, then all interfaces", "localhost", "0.0.0.0"},
+		{"one interface, then all interfaces", lan, "0.0.0.0"},
+		{"localhost, then no host", "localhost", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.running == "" {
+				t.Skip("skipping: this machine has no address besides loopback")
+			}
+			// Any server will do, so this needs no extension download. A hub is
+			// covered by TestHub_SecondHubFails.
+			l, err := net.Listen("tcp4", net.JoinHostPort(tc.running, "0"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			expectPortInUse(t, tc.second, l.Addr().(*net.TCPAddr).Port)
+		})
+	}
+}
+
+// DuckDB accepts hosts that Go cannot look up.
+func TestHub_ListenForms(t *testing.T) {
+	for _, host := range []string{"0", "127.1", "*"} {
+		t.Run(host, func(t *testing.T) {
+			h := startHubOn(t, t.TempDir(), host, freePort(t))
+			h.mustPush(t, "reached", "append", twoDonors)
+			h.expectRows(t, "reached", adaRow, zoeRow)
+			if strings.Contains(h.log(), "does not answer") {
+				t.Errorf("the hub could not reach itself:\n%s", h.log())
+			}
+		})
+	}
+
+	// Without a host, DuckDB binds only localhost, so a server on another
+	// interface is not in the way.
+	t.Run("no host", func(t *testing.T) {
+		lan := lanIP()
+		if lan == "" {
+			t.Skip("skipping: this machine has no address besides loopback")
+		}
+		l, err := net.Listen("tcp4", net.JoinHostPort(lan, "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		h := startHubOn(t, t.TempDir(), "", l.Addr().(*net.TCPAddr).Port)
+		h.mustPush(t, "reached", "append", twoDonors)
+		h.expectRows(t, "reached", adaRow, zoeRow)
+	})
+}
+
+func TestHub_SecondHubFails(t *testing.T) {
+	h := startHub(t, t.TempDir(), freePort(t))
+	expectPortInUse(t, "localhost", h.port)
+	h.mustPush(t, "alive", "append", twoDonors) // the first hub is unharmed
+	h.expectRows(t, "alive", adaRow, zoeRow)
+}
+
+// expectPortInUse starts a hub on a taken port. It must exit by itself, name
+// the address, and leave no files behind.
+func expectPortInUse(t *testing.T, host string, port int) {
+	t.Helper()
+	if err := trackInputs(); err != nil {
+		t.Fatal(err)
+	}
+	dir, listen := t.TempDir(), fmt.Sprintf("%s:%d", host, port)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, waddlerBin, "hub", "--listen", listen,
+		"--db", filepath.Join(dir, "hub.duckdb"),
+		"--token-file", filepath.Join(dir, "hub.token")).CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("the hub on %s was still running after 10s:\n%s", listen, out)
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("want a non-zero exit, got %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "cannot listen on "+listen) ||
+		!strings.Contains(string(out), "already in use") {
+		t.Errorf("the error does not say that %s is in use:\n%s", listen, out)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) > 0 {
+		t.Errorf("the failed hub left files behind: %v %v", files, err)
+	}
+}
+
+// lanIP returns an IPv4 address of this machine other than loopback, or "".
+func lanIP() string {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() && n.IP.To4() != nil {
+			return n.IP.String()
+		}
+	}
+	return ""
 }
