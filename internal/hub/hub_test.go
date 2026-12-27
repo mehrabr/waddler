@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -519,6 +520,194 @@ func TestHub_DataSurvivesRestart(t *testing.T) {
 	second.expectRows(t, "kept", adaRow, zoeRow)
 	second.mustPush(t, "kept", "append", "id,name,amount\n3,Lin,5.25\n")
 	second.expectRows(t, "kept", adaRow, zoeRow, `{"id":3,"name":"Lin","amount":5.25}`)
+}
+
+func TestHub_EmptyTokenFileBecomesPrivate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hub.token")
+	writeFile(t, path, "", 0o644)
+	reader, err := os.Open(path) // another user could hold this from before
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	h := startHub(t, dir, freePort(t))
+	h.expectPrivateTokenFile(t)
+	if b, err := io.ReadAll(reader); err != nil || len(b) > 0 {
+		t.Errorf("a reader from before the token was written got %d bytes, err %v", len(b), err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".waddler-token-*")); len(left) > 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+	h.mustPush(t, "pushed", "append", twoDonors)
+	h.expectRows(t, "pushed", adaRow, zoeRow)
+}
+
+func TestHub_TokenFileLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping: links need extra rights on Windows")
+	}
+	for _, name := range []string{"to an empty file", "to a missing file"} {
+		t.Run(name, func(t *testing.T) {
+			dir, secrets := t.TempDir(), t.TempDir()
+			target := filepath.Join(secrets, "real.token")
+			if name == "to an empty file" {
+				writeFile(t, target, "", 0o644)
+			}
+			rel, err := filepath.Rel(dir, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "hub.token")
+			if err := os.Symlink(rel, link); err != nil {
+				t.Fatal(err)
+			}
+			h := startHub(t, dir, freePort(t))
+			h.expectPrivateTokenFile(t)
+			if got, err := os.Readlink(link); err != nil || got != rel {
+				t.Errorf("the link is now %q, err %v; want %q", got, err, rel)
+			}
+			if b, err := os.ReadFile(target); err != nil || strings.TrimSpace(string(b)) != h.token {
+				t.Errorf("the link's target does not hold the token, err %v", err)
+			}
+		})
+	}
+}
+
+func TestHub_ExistingTokenFileIsUnchanged(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping: Windows has no Unix file modes")
+	}
+	const content = "  not-a-real-token\n\n"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hub.token")
+	writeFile(t, path, content, 0o640)
+	h := startHub(t, dir, freePort(t))
+	expectFile(t, path, content, 0o640)
+	if !strings.Contains(h.log(), "other users may have access") {
+		t.Errorf("no warning about the file's mode:\n%s", h.log())
+	}
+	if strings.Contains(h.log(), "not-a-real-token") {
+		t.Error("the log contains the token")
+	}
+}
+
+// The hub must stop, not replace a token that it cannot read or serve with one
+// that it cannot store.
+func TestHub_TokenFileErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping: Windows has no Unix file modes")
+	}
+	for _, tc := range []struct {
+		name, content     string
+		fileMode, dirMode os.FileMode
+		want              string
+	}{
+		{"unreadable file", "not-a-real-token\n", 0o200, 0o755, "read token file"},
+		{"read-only folder", "", 0o644, 0o555, "write token file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := trackInputs(); err != nil {
+				t.Fatal(err)
+			}
+			dir, secrets := t.TempDir(), t.TempDir()
+			path := filepath.Join(secrets, "hub.token")
+			writeFile(t, path, tc.content, tc.fileMode)
+			if err := os.Chmod(secrets, tc.dirMode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+
+			args := []string{waddlerBin, "hub",
+				"--db", filepath.Join(dir, "hub.duckdb"),
+				"--listen", fmt.Sprintf("localhost:%d", freePort(t)),
+				"--token-file", path}
+			if os.Geteuid() == 0 { // root ignores file modes until it drops its capabilities
+				args = append([]string{"setpriv", "--inh-caps=-all", "--bounding-set=-all"}, args...)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput()
+			if ctx.Err() != nil {
+				t.Error("the hub kept running")
+			}
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || !strings.Contains(string(out), tc.want) ||
+				!strings.Contains(string(out), "permission denied") {
+				t.Errorf("want a failure with %q and permission denied, got %v\n%s", tc.want, err, out)
+			}
+			expectFile(t, path, tc.content, tc.fileMode)
+		})
+	}
+}
+
+// A pipe stands in for a device, which only root can create.
+func TestHub_TokenFileNotRegular(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping: Windows has no named pipes in folders")
+	}
+	if err := trackInputs(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pipe, link := filepath.Join(dir, "pipe"), filepath.Join(dir, "hub.token")
+	if out, err := exec.Command("mkfifo", pipe).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo: %v\n%s", err, out)
+	}
+	if err := os.Symlink(pipe, link); err != nil {
+		t.Fatal(err)
+	}
+	go func() { // the hub's read waits for a writer, then finds nothing
+		if w, err := os.OpenFile(pipe, os.O_WRONLY, 0); err == nil {
+			w.Close()
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, waddlerBin, "hub",
+		"--db", filepath.Join(dir, "hub.duckdb"),
+		"--listen", fmt.Sprintf("localhost:%d", freePort(t)),
+		"--token-file", link).CombinedOutput()
+	if ctx.Err() != nil {
+		t.Error("the hub kept running")
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || !strings.Contains(string(out), "not a regular file") {
+		t.Errorf("want a failure with \"not a regular file\", got %v\n%s", err, out)
+	}
+	if info, err := os.Lstat(pipe); err != nil || info.Mode().Type() != fs.ModeNamedPipe {
+		t.Errorf("the pipe was replaced: %v, err %v", info, err)
+	}
+}
+
+// writeFile creates a file with exactly this mode, whatever the umask is.
+func writeFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectFile(t *testing.T, path, content string, mode os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != mode {
+		t.Errorf("%s has mode %o, want %o", path, got, mode)
+	}
+	if err := os.Chmod(path, 0o600); err != nil { // so that this test can read it
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != content {
+		t.Errorf("the content of %s changed, err %v", path, err)
+	}
 }
 
 func TestHub_GeneratedTokensDiffer(t *testing.T) {
