@@ -35,7 +35,7 @@ func Run(p *config.Pipeline) (*Result, error) {
 
 	log.Info("starting pipeline", "name", p.Name)
 
-	// Report simple mistakes before the slow part, not after it.
+	// Report simple mistakes before the slow part. Register and Write find them too.
 	for _, s := range p.Sources {
 		if err := source.Check(s); err != nil {
 			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)

@@ -194,12 +194,15 @@ Some of these pipelines ran before but lost rows without saying so.
 
 # Simple mistakes are reported first
 
-- **A run that cannot succeed now fails before it reads any data** when a source
-  file is missing, an environment variable for a DSN or token is not set, or the
-  output cannot be written. Before, the sources above the mistake were read
-  first, and an output problem came after the transform and the checks.
+- **Some runs that cannot succeed now fail before they read any data**: when a
+  source file is missing, an environment variable for a DSN or token is not set,
+  the output path is a directory, or a parent folder of the output is a file.
+  Before, the sources above the mistake were read first, and an output problem
+  came after the transform and the checks.
+- **These must now be right when the run starts.** Before, a run succeeded if a
+  later source file appeared (or replaced a directory of that name), or a problem
+  with the output path was fixed, while the sources above it were read. That run
+  now fails.
+- A read-only output folder is still reported at the end.
 - If several things are wrong, a different one may be reported first.
-- Every source file must exist when the run starts. Before, a file could still
-  appear while the sources above it were read.
-- An output path that is a folder, or is in a read-only folder, has a clearer
-  message.
+- An output path that is a directory has a clearer message.

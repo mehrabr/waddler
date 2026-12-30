@@ -41,6 +41,8 @@ func TestRun_ReportsSimpleMistakesFirst(t *testing.T) {
 			`runner: source "last": source "last": file not found: ` + absent},
 		{"parquet", config.Source{Type: "parquet", Path: absent}, csvTo(old),
 			`runner: source "last": source "last": file not found: ` + absent},
+		{"parquet pattern", config.Source{Type: "parquet", Path: absent + "*.parquet"}, csvTo(old),
+			`runner: source "last": source "last": file not found: ` + absent + "*.parquet"},
 		{"directory", config.Source{Type: "csv", Path: dir}, csvTo(old),
 			`runner: source "last": source "last": ` + dir + ": this is a directory; name one file"},
 		{"dsn", config.Source{Type: "postgres", DSN: "${WADDLER_TEST_UNSET}", Table: "t"}, csvTo(old),
@@ -58,7 +60,6 @@ func TestRun_ReportsSimpleMistakesFirst(t *testing.T) {
 			"runner: output: loader: " + dir + " is a directory; name one file"},
 		// Without a simple mistake the broken source is reported, and no folder is made.
 		{"none", config.Source{Type: "csv", Path: good}, csvTo(filepath.Join(dir, "new", "out.csv")), `runner: source "broken"`},
-		{"parquet pattern", config.Source{Type: "parquet", Path: absent + "*.parquet"}, csvTo(old), `runner: source "broken"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

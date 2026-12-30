@@ -39,17 +39,14 @@ func Register(eng *engine.Engine, s config.Source) error {
 	}
 }
 
-// Check finds mistakes in s that need no reading: a missing file or an unset
-// variable. The errors are those of Register.
+// Check finds mistakes in s without reading it: a missing file, a directory in
+// place of a csv or json file, or an unset variable. Register reports the same
+// errors, but only after the sources before s are read.
 func Check(s config.Source) error {
 	var err error
 	switch s.Type {
-	case "csv", "json":
+	case "csv", "json", "parquet":
 		err = checkPath(s)
-	case "parquet":
-		if !strings.ContainsAny(s.Path, "*?[:") { // a pattern or an address is left to Register
-			err = checkPath(s)
-		}
 	case "postgres":
 		_, err = expandDSN(s)
 	case "motherduck":
@@ -60,6 +57,7 @@ func Check(s config.Source) error {
 	return err
 }
 
+// checkPath takes a path as a name, never as a pattern or an address.
 func checkPath(s config.Source) error {
 	info, err := os.Stat(s.Path)
 	switch {
