@@ -123,6 +123,8 @@ sources:
 - Only `"` is a quote character. A `'` is read as text.
 - An empty file fails. A file with only a header loads with no rows.
 - A `.csv.gz` or `.csv.zst` file that is cut off or corrupt fails.
+- The run fails if another program replaces the file during it. Rows added at the
+  end are usually fine, but the run can fail if they use quotes differently.
 - Column types come from the whole file. One `n/a` in a column of numbers makes
   the whole column text. Add a `validate` rule if a column must be numeric.
 - A column of whole numbers that also has decimals, or numbers of more than 19
@@ -183,6 +185,32 @@ schedule: "0 6 * * *"   # daily at 6am
 ```bash
 waddler serve pipeline.yml
 ```
+
+If a run is still going when the next one is due, the next one is skipped, and
+the log says so with the time the current run has taken:
+`skipped this scheduled run: the previous run is still going running_for=2m0s`.
+
+A run holds back later ones for one hour. The first one due after that starts
+beside it, with a warning in the log, so that a stuck run does not stop the
+schedule for good. This means that **runs can overlap when one takes more than an
+hour**. They then share the memory and the output file. Set a schedule that
+leaves enough time for the slowest run.
+
+A Postgres server that stops answering ends the run with an error in most cases,
+so the schedule goes on:
+
+- A server that accepts a connection but never answers fails after 30 seconds,
+  for each host in the DSN. Set `connect_timeout` in the DSN, or
+  `PGCONNECT_TIMEOUT`, to change this.
+- A server that disappears during a read, such as a dropped network, fails after
+  about 5 minutes. Set `keepalives_idle`, `keepalives_interval`,
+  `keepalives_count` and `tcp_user_timeout` in the DSN to change this. On systems
+  other than Linux it can take longer.
+- With a Postgres service file, none of these are added. Set them in that file.
+- **Not covered:** a server or proxy that freezes during a read while its machine
+  still answers. That run waits for as long as the freeze lasts. Later runs are
+  skipped for up to an hour, and then start again. Restart `waddler` to clear the
+  stuck run and its memory.
 
 ## Secrets
 

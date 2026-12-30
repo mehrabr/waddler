@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/robfig/cron/v3"
 	"github.com/spf13/cobra"
@@ -78,11 +80,11 @@ func cmdServe() *cobra.Command {
 				return fmt.Errorf("no 'schedule' field in pipeline — add e.g. schedule: \"0 6 * * *\"")
 			}
 			c := cron.New()
-			if _, err := c.AddFunc(p.Schedule, func() {
+			if _, err := c.AddFunc(p.Schedule, oneAtATime(maxHold, func() {
 				if _, err := runner.Run(p); err != nil {
 					slog.Error("pipeline failed", "err", err)
 				}
-			}); err != nil {
+			})); err != nil {
 				return fmt.Errorf("invalid cron expression %q: %w", p.Schedule, err)
 			}
 			c.Start()
@@ -90,6 +92,44 @@ func cmdServe() *cobra.Command {
 			fmt.Printf("⏰ Scheduler running — %s on %q. Press Ctrl+C to stop.\n", p.Name, p.Schedule)
 			select {}
 		},
+	}
+}
+
+// maxHold is how long one run keeps later ones from starting. Without a limit, a
+// run that never ends would stop the schedule for good.
+const maxHold = time.Hour
+
+// oneAtATime returns run without overlap: a call made while an earlier one is
+// still going only logs. Two runs at once would share memory and the output file.
+// An earlier run that has been going for limit no longer counts.
+func oneAtATime(limit time.Duration, run func()) func() {
+	var mu sync.Mutex
+	var current *time.Time // when the newest run started; nil after it ends
+	return func() {
+		started := time.Now()
+		mu.Lock()
+		if current != nil {
+			// Ticks come a little early or late, so compare whole seconds.
+			running := started.Sub(*current).Round(time.Second)
+			if running < limit {
+				mu.Unlock()
+				slog.Warn("skipped this scheduled run: the previous run is still going",
+					"running_for", running)
+				return
+			}
+			slog.Warn("starting a run beside the previous one, which is still going and may be stuck",
+				"running_for", running)
+		}
+		current = &started
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			if current == &started { // a newer run may have taken over
+				current = nil
+			}
+			mu.Unlock()
+		}()
+		run()
 	}
 }
 

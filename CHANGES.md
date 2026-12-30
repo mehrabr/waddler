@@ -145,7 +145,8 @@ Some of these pipelines ran before but lost rows without saying so.
     first 20480 rows counted, and later values that did not fit were changed
     without an error: 1.5 became 2 in a column of whole numbers. One late word in
     a column of numbers now makes the column text. Before, the run failed. Large
-    files take longer: about 3 seconds instead of 1.5 for 3 million CSV rows.
+    files take longer, and most of all a CSV with values in a less usual form
+    after the first rows, such as 31/01/2024, 007 or 1e5.
 11. **`waddler hub` refuses to start when its port is in use.** Before, two hubs
     could share a port, and clients got authentication errors.
 
@@ -208,3 +209,90 @@ Some of these pipelines ran before but lost rows without saying so.
   and the file was replaced.
 - The README no longer says "zero-code" or "one static binary". You write the
   SQL, and the binary needs the C++ and C libraries of the system.
+
+---
+
+# Scheduling
+
+- **`waddler serve` skips a run that is due while another is still going.**
+  Before, it started a second run beside the first, and then a third. They used
+  up the memory and could leave a corrupt output file. The log says how long the
+  current run has taken.
+- **A run holds back later ones for one hour.** The first run due after that
+  starts beside it, with a warning, so a stuck run cannot stop the schedule for
+  good. Runs that take more than an hour can still overlap.
+- **A Postgres server that accepts a connection but never answers fails after 30
+  seconds.** Before, the run waited forever. `connect_timeout` in the DSN,
+  `PGCONNECT_TIMEOUT` and service files still decide when they are used.
+- **A Postgres server that disappears during a read fails after about 5
+  minutes** on Linux, and may take longer elsewhere. Before, it took over 2
+  hours during a read. A server or proxy that freezes while
+  its machine still answers is not noticed; the one-hour limit covers that case.
+  See "Scheduling" in the README.
+
+---
+
+# Faster lookups in large Postgres tables
+
+- **Reading a few rows from a very large Postgres table sends about 16 queries**,
+  not one for every 1,000 pages (8 MB). On a 5 GB table that was 700 queries, each
+  a round trip. This applies when the pipeline has one source and reads it once, to
+  the end: `SELECT ... FROM source`, then at most `WHERE`, `GROUP BY`, `HAVING` or
+  `ORDER BY`. Everything else is read as before, for example:
+  - a second source, a join, a subquery, a `WITH`, a `LIMIT`, an alias for the
+    source, or a check that reads the source. DuckDB may stop such a read early, and
+    then it still receives the rest of every open query.
+  - tables under 16,000 pages (about 130 MB), and tables never vacuumed or analyzed
+  - a session with a `statement_timeout`, or an `idle_in_transaction_session_timeout`
+    under one hour. A longer query could hit it.
+  - a table whose name in the pipeline differs in upper or lower case, and a role
+    that cannot read `pg_settings`
+- Without an `ORDER BY`, rows from a large table may come in a different order
+  than before. That order was never guaranteed.
+
+---
+
+# JSON types are detected once per run
+
+- **DuckDB reads a JSON file over 32 MB once to detect its types**, not again each
+  time the transform uses the source.
+- **Results stay the same.** Values, types, the order of rows and the last digits of
+  a sum come out as before. DuckDB never fixed the order of rows without `ORDER BY`
+  when it uses several threads, and still does not.
+  Where rows tie in `ORDER BY ... LIMIT`, a run can occasionally keep different tied
+  rows.
+- **If such a file changes before the transform starts, DuckDB detects its types
+  again**, so the run goes on as it did before. **If it first changes while the
+  transform or the checks run, the run fails before anything is written.** Run it
+  again. Rows added at the end are enough for that, and so is a new modification time
+  alone, from `touch` or an identical copy, or if the file is moved or deleted after
+  it was read. waddler compares the file's identity, size, time and first 64 KB. In
+  the first version of this change it did not look, and a file that changed could
+  give nulls or rounded numbers without an error.
+- These files are still read each time: up to 32 MB; `.gz` and `.zst`; listed after
+  a Postgres or MotherDuck source; without a line break after the last row, unless
+  the file is an array; rows that are not objects; dates inside another object or
+  list, or not written as `2024-01-31` or `2024-01-31 10:30:00`; and keys that
+  differ only in case, or are empty.
+- So is every JSON file if the transform or a check has a join, `EXCEPT`,
+  `INTERSECT`, a sample, or a subquery inside an expression, such as
+  `WHERE id IN (SELECT ...)`. `UNION`, `WITH` and `FROM (SELECT ...)` are fine.
+  The same goes for `ORDER BY` with a `LIMIT` and `OFFSET` that add up to more than
+  5000 or are not plain numbers. For these DuckDB needs to know the number of rows.
+
+---
+
+# Simple mistakes are reported first
+
+- **Some runs that cannot succeed now fail before they read any data**: when a
+  source file is missing, an environment variable for a DSN or token is not set,
+  the output path is a directory, or a parent folder of the output is a file.
+  Before, the sources above the mistake were read first, and an output problem
+  came after the transform and the checks.
+- **These must now be right when the run starts.** Before, a run succeeded if a
+  later source file appeared (or replaced a directory of that name), or a problem
+  with the output path was fixed, while the sources above it were read. That run
+  now fails.
+- A read-only output folder is still reported at the end.
+- If several things are wrong, a different one may be reported first.
+- An output path that is a directory has a clearer message.

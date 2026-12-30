@@ -35,19 +35,40 @@ func Run(p *config.Pipeline) (*Result, error) {
 
 	log.Info("starting pipeline", "name", p.Name)
 
+	// Report simple mistakes before the slow part. Register and Write find them too.
+	for _, s := range p.Sources {
+		if err := source.Check(s); err != nil {
+			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
+		}
+	}
+	if err := loader.Check(p.Output); err != nil {
+		return nil, fmt.Errorf("runner: output: %w", err)
+	}
+
 	eng, err := engine.New()
 	if err != nil {
 		return nil, fmt.Errorf("runner: open engine: %w", err)
 	}
 	defer eng.Close()
 
+	var checks []func() error
+	statements := []string{p.Transform}
+	for _, a := range p.Validate {
+		statements = append(statements, strings.ReplaceAll(a.SQL, "{transform}", resultSQL))
+	}
 	for _, s := range p.Sources {
+		checks = append(checks, source.Watch(s))
+		s.SQL = statements
 		log.Info("registering source", "name", s.Name, "type", s.Type)
+		s.ReadsAll = p.ReadsAll()
 		if err := source.Register(eng, s); err != nil {
 			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
 		}
 	}
 
+	if err := eng.Refresh(); err != nil {
+		return nil, fmt.Errorf("runner: %w", err)
+	}
 	log.Info("running transform")
 	if err := eng.Materialize(resultTable, p.Transform); err != nil {
 		return nil, fmt.Errorf(
@@ -66,6 +87,12 @@ func Run(p *config.Pipeline) (*Result, error) {
 			return nil, fmt.Errorf("runner: validation failed: %w", err)
 		}
 		log.Info("all validation rules passed")
+	}
+
+	for _, unchanged := range append(checks, eng.Unchanged) {
+		if err := unchanged(); err != nil {
+			return nil, fmt.Errorf("runner: %w", err)
+		}
 	}
 
 	outputPath, err := loader.Write(eng, p, resultSQL)

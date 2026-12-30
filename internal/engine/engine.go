@@ -10,7 +10,10 @@ import (
 	"github.com/mehrabr/waddler/internal/sqlutil"
 )
 
-type Engine struct{ db *sql.DB }
+type Engine struct {
+	db                 *sql.DB
+	refresh, unchanged []func() error
+}
 
 // New opens an in-memory DuckDB instance.
 func New() (*Engine, error) {
@@ -32,6 +35,27 @@ func New() (*Engine, error) {
 func (e *Engine) Exec(query string, args ...any) error {
 	if _, err := e.db.Exec(query, args...); err != nil {
 		return fmt.Errorf("query failed: %w", err)
+	}
+	return nil
+}
+
+// OnChange adds functions for Refresh and Unchanged to call.
+func (e *Engine) OnChange(refresh, unchanged func() error) {
+	e.refresh, e.unchanged = append(e.refresh, refresh), append(e.unchanged, unchanged)
+}
+
+// Refresh is for before the transform. It brings views up to date with files that
+// have changed since they were registered.
+func (e *Engine) Refresh() error { return callAll(e.refresh) }
+
+// Unchanged is for after the last read. It fails if a file has changed.
+func (e *Engine) Unchanged() error { return callAll(e.unchanged) }
+
+func callAll(functions []func() error) error {
+	for _, f := range functions {
+		if err := f(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
