@@ -73,6 +73,12 @@ func TestCSV_Loads(t *testing.T) {
 		"header only":               {"a,b\n", "a,b: "},
 		"values that start with #":  {"id,tag\n#1,x\n#2,y\n3,z\n", "id,tag: #1,x / #2,y / 3,z"},
 		"empty cells":               {"a,b\n,\n1,2\n", "a,b: NULL,NULL / 1,2"},
+		"repeated and empty names":  {"a,a,A,,\" b \"\n1,2,3,4,5\n", "a,a_1,A_2,column3,b: 1,2,3,4,5"},
+		"names with quotes":         {"it's,\"a\"\"b\",select\n1,2,3\n", "it's,a\"b,select: 1,2,3"},
+		"name with a zero byte":     {"a,b\x00c\n1,2\n", "a,b\x00c: 1,2"},
+		"CR":                        {"a,b\r1,x\r2,y\r", "a,b: 1,x / 2,y"},
+		"doubled quotes":            {"a,b\n1,\"say \"\"hi\"\"\"\n", "a,b: 1,say \"hi\""},
+		"day before month":          {"a,b,c\n1,31/01/2024,31.01.2024 10:30:00\n", "a,b,c: 1,2024-01-31,2024-01-31 10:30:00"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := readFile(t, "csv", "in.csv", c.content, nil)
@@ -287,6 +293,83 @@ func TestFile_LateValuesAreKept(t *testing.T) {
 			}
 			if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != tc.want {
 				t.Errorf("%d values, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, tc.want)
+			}
+		})
+	}
+}
+
+// Each timestamp column is checked for time zones by itself.
+func TestCSV_TimeZoneInOneColumn(t *testing.T) {
+	const early = 30_000
+	content := "a,b,c\n" + strings.Repeat("2024-01-01 10:00:00,2024-01-01 10:00:00,2024-01-01 10:00:00\n", early) +
+		"2024-01-01T11:00:00,2024-01-01 11:00:00+05,2024-01-01T11:00:00\n"
+	got, err := readFile(t, "csv", "in.csv", content, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "2024-01-01 11:00:00,2024-01-01 11:00:00+05,2024-01-01 11:00:00"
+	if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != want {
+		t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, want)
+	}
+}
+
+// DuckDB takes about 30 ms to detect the format of a file, even a small one. Every
+// read_csv_auto statement does it, and so does read_csv without auto_detect = false.
+func TestCSV_FormatIsDetectedOnce(t *testing.T) {
+	eng, err := engine.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "in.csv")
+	if err := os.WriteFile(path, []byte("a,b,c\n1,2024-01-01T10:00:00,2024-01-01T10:00:00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	const reads = "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'in.csv') AND "
+	if n, err := eng.ScalarInt64(reads + "NOT contains(message, 'auto_detect = false')"); err != nil || n != 1 {
+		t.Errorf("%d statements detect the format, error %v, want 1", n, err)
+	}
+	if n, err := eng.ScalarInt64(reads + "contains(message, 'regexp_matches(\"')"); err != nil || n != 1 {
+		t.Errorf("%d statements look for time zones, error %v, want 1 for both columns", n, err)
+	}
+	// The view is read again by every query on it.
+	view, err := eng.ScalarString("SELECT sql FROM duckdb_views() WHERE view_name = 'src'")
+	if err != nil || !strings.Contains(view, "auto_detect") {
+		t.Errorf("the view detects the format again: %s, error %v", view, err)
+	}
+}
+
+func TestWatch(t *testing.T) {
+	const start = "a,b\n1,2\n"
+	for name, c := range map[string]struct {
+		now     string
+		changed bool
+	}{
+		"the same":         {start, false},
+		"rows added":       {start + "3,4\n", false},
+		"columns swapped":  {"b,a\n2,1\n", true},
+		"a column renamed": {"a,c\n1,2\n", true},
+		"a column added":   {"a,b,c\n1,2,3\n", true},
+		"CRLF":             {"a,b\r\n1,2\r\n", true},
+		"emptied":          {"", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "in.csv")
+			if err := os.WriteFile(path, []byte(start), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			check := source.Watch(config.Source{Name: "src", Type: "csv", Path: path})
+			if err := os.WriteFile(path, []byte(c.now), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := check(); (err != nil) != c.changed {
+				t.Errorf("error = %v, want one: %v", err, c.changed)
 			}
 		})
 	}

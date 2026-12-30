@@ -121,6 +121,8 @@ sources:
 - Only `"` is a quote character. A `'` is read as text.
 - An empty file fails. A file with only a header loads with no rows.
 - A `.csv.gz` or `.csv.zst` file that is cut off or corrupt fails.
+- The run fails if another program replaces the file during it. Rows added at the
+  end are fine.
 - Column types come from the whole file. One `n/a` in a column of numbers makes
   the whole column text. Add a `validate` rule if a column must be numeric.
 - A column of whole numbers that also has decimals, or numbers of more than 19

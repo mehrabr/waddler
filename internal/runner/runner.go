@@ -41,7 +41,9 @@ func Run(p *config.Pipeline) (*Result, error) {
 	}
 	defer eng.Close()
 
+	var checks []func() error
 	for _, s := range p.Sources {
+		checks = append(checks, source.Watch(s))
 		log.Info("registering source", "name", s.Name, "type", s.Type)
 		if err := source.Register(eng, s); err != nil {
 			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
@@ -66,6 +68,12 @@ func Run(p *config.Pipeline) (*Result, error) {
 			return nil, fmt.Errorf("runner: validation failed: %w", err)
 		}
 		log.Info("all validation rules passed")
+	}
+
+	for _, unchanged := range checks {
+		if err := unchanged(); err != nil {
+			return nil, fmt.Errorf("runner: %w", err)
+		}
 	}
 
 	outputPath, err := loader.Write(eng, p, resultSQL)
