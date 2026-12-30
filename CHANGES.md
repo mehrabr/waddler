@@ -199,6 +199,8 @@ Some of these pipelines ran before but lost rows without saying so.
 - **Results stay the same.** Values, types, the order of rows and the last digits of
   a sum come out as before. DuckDB never fixed the order of rows without `ORDER BY`
   when it uses several threads, and still does not.
+  Where rows tie in `ORDER BY ... LIMIT`, a run can occasionally keep different tied
+  rows.
 - These files are still read each time: up to 32 MB; `.gz` and `.zst`; listed after
   a Postgres or MotherDuck source; without a line break after the last row, unless
   the file is an array; rows that are not objects; dates inside another object or
