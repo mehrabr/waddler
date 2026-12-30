@@ -378,3 +378,31 @@ Some of these pipelines ran before but lost rows without saying so.
   again if its timestamps do too. Other files take no longer.
 - JSON files have no such warning or option. There DuckDB reads `01-02-2024` as
   1 February even in a column that also has `01-13-2024`, which it reads as 13 January.
+
+---
+
+# One reading statement for the transform and each check
+
+- **A transform can no longer run other statements.** Text such as
+  `SELECT 1) AS a; COPY ... TO 'file'; SELECT * FROM (SELECT 1` closed waddler's own
+  bracket, and everything in it ran.
+- **Each check must be one statement that only reads.** Before, a check could run
+  anything, such as `COPY ... TO`, `INSTALL`, or an `ATTACH` that sends the Postgres
+  password to another server. Other SQL now fails with `the sql must be one statement
+  that only reads, such as a SELECT`, and none of it runs.
+- **These checks worked before and now fail:** two statements, even two `SELECT`s
+  (only the last one counted) or a `SET` before a `SELECT`; and one statement that is
+  not a `SELECT` but returned a number, such as `CALL`, `CREATE TABLE ... AS`, `COPY`,
+  or an `INSERT`, `UPDATE` or `DELETE`. Write `SELECT * FROM range(3)` in place of
+  `CALL range(3)`.
+- A transform that is only part of a statement, such as `a JOIN b USING (id)`, still
+  works, but now fails if it also has a `;` in quotes or in a comment. A check now
+  fails if it starts with a comment and then a semicolon.
+- `WITH`, `FROM`, `PIVOT`, `DESCRIBE`, `SUMMARIZE`, `VALUES`, and semicolons and
+  comments at the end work as before. Sources are not read more often. Some syntax
+  errors quote only your SQL now, without the text that waddler puts around it.
+- **This prevents accidents and simple tricks. It is not a sandbox**, so run only
+  pipeline files you trust. The README now lists what one
+  `SELECT` can still do. It can even change a Postgres source: `postgres_execute` can
+  end the read-only transaction. waddler does not block that function, because its
+  name can be hidden. Use a role that can only read.

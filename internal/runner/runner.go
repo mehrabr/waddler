@@ -121,7 +121,7 @@ func runAssertions(eng *engine.Engine, p *config.Pipeline) error {
 			rule = fmt.Sprintf("rule #%d", i+1)
 		}
 		q := strings.ReplaceAll(a.SQL, "{transform}", resultSQL)
-		n, err := eng.ScalarInt64(q)
+		n, err := eng.Check(q)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("  ✗ %s: %v", rule, err))
 			continue

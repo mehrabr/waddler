@@ -134,18 +134,23 @@ func TestRun_LargeJSONChangesDuringRun(t *testing.T) {
 	})
 }
 
+// callOnLog calls a function for every log message until the test ends.
+func callOnLog(t *testing.T, call func(message string)) {
+	// SetDefault also redirects the log package, which the old logger writes to.
+	old, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
+	slog.SetDefault(slog.New(onLog{slog.NewTextHandler(os.Stderr, nil), call}))
+}
+
 // runLogged runs a pipeline over the JSON file and a small second source, and
 // returns the output or the error.
 func runLogged(t *testing.T, path, out string, call func(message string)) (string, error) {
 	t.Helper()
-	// SetDefault also redirects the log package, which the old logger writes to.
-	old, writer, flags := slog.Default(), log.Writer(), log.Flags()
-	defer func() {
-		slog.SetDefault(old)
-		log.SetOutput(writer)
-		log.SetFlags(flags)
-	}()
-	slog.SetDefault(slog.New(onLog{slog.NewTextHandler(os.Stderr, nil), call}))
+	callOnLog(t, call)
 	_, err := runner.Run(&config.Pipeline{
 		Name: "changes",
 		Sources: []config.Source{

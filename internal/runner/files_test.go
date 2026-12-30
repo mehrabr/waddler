@@ -196,29 +196,36 @@ func TestRun_UnevenCSVFailsWithoutOutput(t *testing.T) {
 	}
 }
 
-// The rule replaces the source after the transform has read it.
+// Another program replaces the source after the transform has read it.
 func TestRun_CSVReplacedDuringRun(t *testing.T) {
 	for now, wantErr := range map[string]bool{
-		"SELECT 2 AS b, 1 AS a":                       true,
-		"SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4": false, // rows added at the end
+		"b,a\n2,1\n":      true,
+		"a,b\n1,2\n3,4\n": false, // rows added at the end
 	} {
 		dir := t.TempDir()
 		in, out := filepath.Join(dir, "in.csv"), filepath.Join(dir, "out.csv")
 		if err := os.WriteFile(in, []byte("a,b\n1,2\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		callOnLog(t, func(message string) {
+			if strings.HasPrefix(message, "running validation") {
+				if err := os.WriteFile(in, []byte(now), 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+		})
 		_, err := runner.Run(&config.Pipeline{
 			Name:      t.Name(),
 			Sources:   []config.Source{{Name: "src", Type: "csv", Path: in}},
 			Transform: "SELECT * FROM src",
-			Validate:  []config.Assertion{{Name: "replace", SQL: "COPY (" + now + ") TO '" + in + "' (FORMAT csv, HEADER)"}},
+			Validate:  []config.Assertion{{Name: "one row", SQL: "SELECT count(*) FROM ({transform})", Expect: ptr(int64(1))}},
 			Output:    config.Output{Type: "csv", Path: out},
 		})
 		if wantErr != (err != nil && strings.Contains(err.Error(), "changed during the run")) {
-			t.Errorf("%s: error = %v, want one about a change: %v", now, err, wantErr)
+			t.Errorf("%q: error = %v, want one about a change: %v", now, err, wantErr)
 		}
 		if _, err := os.Stat(out); os.IsNotExist(err) != wantErr {
-			t.Errorf("%s: stat output: %v, want no file: %v", now, err, wantErr)
+			t.Errorf("%q: stat output: %v, want no file: %v", now, err, wantErr)
 		}
 	}
 }

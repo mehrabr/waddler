@@ -3,6 +3,7 @@ package runner_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mehrabr/waddler/internal/config"
@@ -97,5 +98,33 @@ func TestRun_ValidationFail(t *testing.T) {
 	}
 	if _, err := runner.Run(p); err == nil {
 		t.Error("expected validation failure")
+	}
+}
+
+func TestRun_RefusesMoreThanOneSelect(t *testing.T) {
+	one := int64(1)
+	dir := t.TempDir()
+	copyTo := "COPY (SELECT 1) TO '" + filepath.Join(dir, "pwned.csv") + "'"
+	const refused = `"looks harmless": the sql must be one statement that only reads, such as a SELECT`
+	for _, tc := range []struct{ transform, check, want string }{
+		{"SELECT 1) AS a; " + copyTo + "; SELECT * FROM (SELECT 1", "SELECT 1", "Check your SQL in the 'transform' field"},
+		{"SELECT 1", copyTo, refused},
+		{"SELECT 1", copyTo + "; SELECT 1", refused},
+		{"SELECT 1", "ATTACH 'password=SEKRET' AS w (TYPE postgres, SECRET pg_c); SELECT 1", refused},
+		{"SELECT 1", "SELECT 1; SELECT 1", refused},
+	} {
+		_, err := runner.Run(&config.Pipeline{
+			Name:      "refused",
+			Sources:   []config.Source{{Name: "donations", Type: "csv", Path: testdataPath("donations.csv")}},
+			Transform: tc.transform,
+			Validate:  []config.Assertion{{Name: "looks harmless", SQL: tc.check, Expect: &one}},
+			Output:    config.Output{Type: "csv", Path: filepath.Join(dir, "out.csv")},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "SEKRET") {
+			t.Errorf("transform %q, check %q: got %v, want %q", tc.transform, tc.check, err, tc.want)
+		}
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) > 0 {
+		t.Errorf("wrote %v, error %v", files, err)
 	}
 }

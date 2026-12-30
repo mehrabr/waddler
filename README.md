@@ -80,7 +80,7 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
   its `name`, which your transform queries directly. Names that differ only in
   case, such as `a` and `A`, are the same name in SQL, so they are refused.
 - **`transform`** (required) — a single SQL `SELECT` over the source views. It
-  may end with a semicolon or a comment.
+  may end with a semicolon or a comment. A second statement fails.
 - **`validate`** (optional) — data-quality rules run before the output is
   written. If any fail, nothing is written.
 - **`output`** (required) — where the result goes.
@@ -202,9 +202,29 @@ validate:
     expect_min: 1
 ```
 
+The SQL must be one statement that only reads, such as a `SELECT`.
+
 Supported checks: `expect` (exact), `expect_min`, `expect_max`. Each rule needs
 at least one. All failing rules are reported together, and a rule whose SQL has an
 error counts as failing.
+
+### Run only files you trust
+
+**A pipeline file is code.** Read a file from someone else before you run it, as you
+would read a script. `transform` and `validate` accept only one reading statement
+each. That prevents accidents and simple tricks, but **it is not a sandbox**. A single
+`SELECT` can still:
+
+- read any file that your user can read, such as a password file, and put it in
+  the output
+- open web addresses and other databases, and so send data, or a password in
+  `PGPASSWORD`, to another server
+- write or replace some files
+- **change your Postgres database**. waddler attaches it as read-only, but the
+  function `postgres_execute` can get around that. Use a Postgres role that has
+  no right to change anything.
+
+The `output` can also replace any file that your user can write.
 
 ### Scheduling
 

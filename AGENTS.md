@@ -48,6 +48,9 @@ CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 - Never print a password, token or DSN, in errors or in logs. DuckDB errors can
   contain them. Tokens in YAML must be `${VAR}` references.
 - Quote every name and value that goes into SQL with `internal/sqlutil`.
+- SQL from a pipeline file runs only through `Engine.Materialize` and
+  `Engine.Check`, which refuse a second statement. The driver runs all of them.
+  This prevents accidents and simple tricks. It is not a sandbox.
 - The transform runs once, into a temp table. The row count, checks and output
   read that table.
 - Tests compare the values that come out, not only row counts or that a file
@@ -59,7 +62,7 @@ CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 | Surface | What the tests check | Can an agent check it alone? |
 |---|---|---|
 | CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. A warning when the order of day and month is a guess. File names with `[`, `*` or `?` | Yes |
-| Transform | A semicolon or comment at the end, and that two statements fail | Yes |
+| Transform and checks | A semicolon or comment at the end, that only one reading statement runs, and that looking at the SQL first does not read a source again | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
 | `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names, misspelled keys, and that a killed run leaves no partial output | Yes |
 | `serve` | Rejects a missing or invalid schedule. Runs do not overlap, the schedule goes on after a slow run, and a stuck run holds it for an hour. A silent Postgres server fails. No test drops the network during a read | Yes. A test uses `@every 1s` |
