@@ -255,10 +255,12 @@ func escapeIsUnused(file string) bool {
 }
 
 // plainValue has, for each type, a test that a value is written in the one plain
-// way that DuckDB always takes for that type.
+// way that DuckDB always takes for that type. Such a value is also kept exactly:
+// numbers with a decimal point may have 15 digits, which is what a DOUBLE holds.
+// TestPlainTypesMatchDuckDB checks these tests against DuckDB.
 var plainValue = map[string]string{
 	"BIGINT":    "TRY_CAST(%[1]s AS BIGINT)::VARCHAR = %[1]s",
-	"DOUBLE":    `regexp_full_match(%[1]s, '-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,17})?')`,
+	"DOUBLE":    `strlen(%[1]s) <= 16 AND regexp_full_match(%[1]s, '-?(0|[1-9][0-9]{0,14})(\.[0-9]+)?')`,
 	"DATE":      "strlen(%[1]s) = 10 AND TRY_CAST(%[1]s AS DATE)::VARCHAR = %[1]s",
 	"TIMESTAMP": "strlen(%[1]s) = 19 AND TRY_CAST(%[1]s AS TIMESTAMP)::VARCHAR = %[1]s",
 	"BOOLEAN":   "%[1]s IN ('true', 'false')",
@@ -314,6 +316,7 @@ const sampleRows = 20_000
 // delimiter and header stay as DuckDB finds them in the start of the file,
 // because that is how the rows were checked. plain is from countPlain.
 func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, found *csvFormat) error {
+	sampled := found.columns
 	if rows > sampleRows { // otherwise the sniffer has seen every row
 		whole, err := sniffCSV(eng, args+wholeFile)
 		// Fixing the header changes the types that DuckDB finds, so that is done only
@@ -332,7 +335,10 @@ func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, 
 	var times []int
 	var zoned []string
 	for i, c := range found.columns {
-		if c.Type == "TIMESTAMP" && (i >= len(plain) || !plain[i]) { // a plain value has no zone
+		if c.Type == "TIMESTAMP" {
+			if i < len(plain) && plain[i] && sampled[i].Type == "TIMESTAMP" {
+				continue // a plain timestamp has no zone
+			}
 			asText.columns[i].Type = "VARCHAR"
 			times = append(times, i)
 			zoned = append(zoned, fmt.Sprintf(`count(*) FILTER (
