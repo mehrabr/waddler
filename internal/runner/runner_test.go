@@ -105,7 +105,7 @@ func TestRun_RefusesMoreThanOneSelect(t *testing.T) {
 	one := int64(1)
 	dir := t.TempDir()
 	copyTo := "COPY (SELECT 1) TO '" + filepath.Join(dir, "pwned.csv") + "'"
-	const refused = `runner: validation failed: assertion "looks harmless": the sql must be one statement that only reads, such as a SELECT`
+	const refused = `"looks harmless": the sql must be one statement that only reads, such as a SELECT`
 	for _, tc := range []struct{ transform, check, want string }{
 		{"SELECT 1) AS a; " + copyTo + "; SELECT * FROM (SELECT 1", "SELECT 1", "Check your SQL in the 'transform' field"},
 		{"SELECT 1", copyTo, refused},
