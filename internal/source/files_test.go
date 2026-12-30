@@ -345,6 +345,42 @@ func TestCSV_FormatIsDetectedOnce(t *testing.T) {
 	}
 }
 
+// DuckDB reads a CSV file through a buffer of about 30 MB. If each source kept one
+// until the transform ended, a transform over 100 small files would need 5 GB.
+func TestCSV_ManySmallSourcesNeedLittleMemory(t *testing.T) {
+	eng, err := engine.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Exec("SET memory_limit = '300MB'"); err != nil {
+		t.Fatal(err)
+	}
+	var reads, want []string
+	for i := range 20 {
+		name := fmt.Sprintf("s%d", i)
+		path := filepath.Join(t.TempDir(), name+".csv")
+		if err := os.WriteFile(path, fmt.Appendf(nil, "id,v\n%d,a\n%d,b\n", i, i+100), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.Register(eng, config.Source{Name: name, Type: "csv", Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		reads = append(reads, "SELECT id, v FROM "+name)
+		want = append(want, fmt.Sprintf("%da %db", i, i+100))
+	}
+	if err := eng.Materialize("result", strings.Join(reads, " UNION ALL ")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ScalarString("SELECT string_agg(id || v, ' ') FROM result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != strings.Join(want, " ") {
+		t.Errorf("got %s, want %s", got, strings.Join(want, " "))
+	}
+}
+
 // DuckDB tries each escape character unless it is told which one to use. It is told
 // only if the file has nothing to escape.
 func TestCSV_EscapeIsDetectedOnlyIfUsed(t *testing.T) {
