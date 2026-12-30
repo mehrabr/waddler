@@ -354,17 +354,20 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	table := fmt.Sprintf("%s.%s.%s", alias, sqlutil.QuoteIdent(schema), sqlutil.QuoteIdent(s.Table))
 	// Read enums as text: they sort by label, and an append still works after the enum gains a value.
-	// The page count comes in the same statement: that costs one round trip instead of about eight.
-	// If two schemas have a table of this name, the smaller count is the safe one.
-	info, err := eng.ScalarString(`SELECT (SELECT coalesce(min(relpages), 0) FROM ` + alias + `.pg_catalog.pg_class
-		WHERE relname = ` + sqlutil.QuoteLiteral(s.Table) + `) || ' ' || coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
-		replace(column_name, '"', '""'), regexp_extract(column_type, '(\[\])*$')), ', '), '')
-		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`)
+	// The page count comes with them, in one transaction. That takes no more round trips than reading
+	// the enums alone without BEGIN, because the driver prepares and runs each statement separately.
+	info, err := eng.ScalarString(`BEGIN; SET VARIABLE waddler_table = (
+		SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
+		replace(column_name, '"', '""'), regexp_extract(column_type, '(\[\])*$')), ', '), '') || ';' || (` + pagesSQL(alias, schema, s.Table) + `)
+		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')); COMMIT;
+		SELECT getvariable('waddler_table')`)
 	if err != nil {
+		_ = eng.Exec("ROLLBACK")
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
-	pages, casts, _ := strings.Cut(info, " ")
-	if err := splitScans(eng, pages); err != nil {
+	cut := strings.LastIndex(info, ";")
+	casts := info[:cut]
+	if err := splitScans(eng, info[cut+1:]); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	if casts != "" {
@@ -374,6 +377,19 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// pagesSQL gets the page count of a table, for splitScans. It gives at most 16,000
+// when the session has a timeout that longer queries could hit: one for each
+// statement, or one for a connection that waits in its transaction while the others
+// finish. Some hosts set the second to a day, which is long enough.
+func pagesSQL(db, schema, table string) string {
+	catalog := db + ".pg_catalog."
+	return `SELECT coalesce(max(least(relpages, (SELECT CASE WHEN count(*) > 0 THEN 16000 END FROM ` + catalog + `pg_settings
+			WHERE setting <> '0' AND (name = 'statement_timeout'
+				OR name = 'idle_in_transaction_session_timeout' AND TRY_CAST(setting AS BIGINT) < 3600000)))), 0)
+		FROM ` + catalog + `pg_class c JOIN ` + catalog + `pg_namespace n ON n.oid = c.relnamespace
+		WHERE nspname = ` + sqlutil.QuoteLiteral(schema) + ` AND relname = ` + sqlutil.QuoteLiteral(table)
 }
 
 // splitScans sets how many pages of a table each Postgres query reads. DuckDB

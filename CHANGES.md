@@ -196,6 +196,11 @@ Some of these pipelines ran before but lost rows without saying so.
 
 - **Reading a few rows from a very large Postgres table sends about 16 queries**,
   not one for every 1,000 pages (8 MB). On a 5 GB table that was 700 queries, each
-  a round trip. Tables under 16,000 pages (about 130 MB) are read as before.
+  a round trip. These are read as before:
+  - tables under 16,000 pages (about 130 MB)
+  - every table, when the Postgres session has a `statement_timeout`, or an
+    `idle_in_transaction_session_timeout` under one hour. A longer query could hit it.
+  - a table whose name in the pipeline differs in upper or lower case
+  - a large table, when the same pipeline also reads one of 2,000 to 16,000 pages
 - Without an `ORDER BY`, rows from a large table may come in a different order
   than before. That order was never guaranteed.

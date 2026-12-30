@@ -383,27 +383,43 @@ func TestPostgres_UsesConfiguredSchema(t *testing.T) {
 func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 	dsn := testDSN(t)
 	schema := newSchema(t, dsn)
+	namesake := newSchema(t, dsn) // its tiny table "large" must not count
 	const create = `CREATE TABLE %[1]s.%[2]s (id int PRIMARY KEY, label text) WITH (autovacuum_enabled = false);
 		INSERT INTO %[1]s.%[2]s SELECT i, '%[2]s' || i FROM generate_series(1, 1000) i;
 		UPDATE pg_class SET relpages = %[3]d WHERE oid = '%[1]s.%[2]s'::regclass;`
-	for table, pages := range map[string]int{"large": 1_300_000, "medium": 50_000, "small": 8_000, "tiny": 1_900} {
-		if err := runPSQL(dsn, fmt.Sprintf(create, schema, table, pages)); err != nil {
+	for _, table := range []struct {
+		schema, name string
+		pages        int
+	}{
+		{schema, "large", 1_300_000}, {schema, "medium", 50_000}, {schema, "small", 8_000}, {schema, "tiny", 1_900},
+		{namesake, "large", 5},
+	} {
+		if err := runPSQL(dsn, fmt.Sprintf(create, table.schema, table.name, table.pages)); err != nil {
+			if strings.Contains(err.Error(), "permission denied for table pg_class") {
+				t.Skipf("the role in %s must be a superuser to run this test", postgresDSNVar)
+			}
 			t.Fatal(err)
 		}
 	}
 	for _, tt := range []struct {
-		tables []string // registered in this order; the first is read
-		want   int64
+		tables  []string // registered in this order; the first is read
+		options string   // PGOPTIONS
+		want    int64
 	}{
-		{[]string{"large"}, 16}, // 1300 without splitScans
-		{[]string{"large", "tiny"}, 16},
-		{[]string{"tiny", "large"}, 1},
-		{[]string{"small"}, 8}, // the same without splitScans
-		{[]string{"small", "large"}, 8},
-		{[]string{"medium", "large"}, 16},
-		{[]string{"large", "medium"}, 416},
+		{[]string{"large"}, "", 16}, // 1300 without splitScans
+		{[]string{"large", "tiny"}, "", 16},
+		{[]string{"tiny", "large"}, "", 1},
+		{[]string{"small"}, "", 8}, // the same without splitScans
+		{[]string{"small", "large"}, "", 8},
+		{[]string{"medium", "large"}, "", 16},
+		{[]string{"large", "medium"}, "", 416},
+		// A longer query could hit these timeouts. 1001 pages for each query makes 1299.
+		{[]string{"large"}, "-c statement_timeout=60s", 1299},
+		{[]string{"large"}, "-c idle_in_transaction_session_timeout=60s", 1299},
+		{[]string{"large"}, "-c idle_in_transaction_session_timeout=1d", 16},
 	} {
-		t.Run(strings.Join(tt.tables, "+"), func(t *testing.T) {
+		t.Run(strings.TrimSpace(strings.Join(tt.tables, "+")+" "+tt.options), func(t *testing.T) {
+			t.Setenv("PGOPTIONS", tt.options)
 			eng := newEngine(t)
 			for _, table := range tt.tables {
 				if err := source.Register(eng, config.Source{
