@@ -35,6 +35,16 @@ func Run(p *config.Pipeline) (*Result, error) {
 
 	log.Info("starting pipeline", "name", p.Name)
 
+	// Report simple mistakes before the slow part, not after it.
+	for _, s := range p.Sources {
+		if err := source.Check(s); err != nil {
+			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
+		}
+	}
+	if err := loader.Check(p.Output); err != nil {
+		return nil, fmt.Errorf("runner: output: %w", err)
+	}
+
 	eng, err := engine.New()
 	if err != nil {
 		return nil, fmt.Errorf("runner: open engine: %w", err)

@@ -189,3 +189,17 @@ Some of these pipelines ran before but lost rows without saying so.
 - **The roadmap is gone**, because it was a plan to extend the hub.
 - MotherDuck appends no longer retry when several clients create the same table
   at once. That was added for the hub.
+
+---
+
+# Simple mistakes are reported first
+
+- **A run that cannot succeed now fails before it reads any data** when a source
+  file is missing, an environment variable for a DSN or token is not set, or the
+  output cannot be written. Before, the sources above the mistake were read
+  first, and an output problem came after the transform and the checks.
+- If several things are wrong, a different one may be reported first.
+- Every source file must exist when the run starts. Before, a file could still
+  appear while the sources above it were read.
+- An output path that is a folder, or is in a read-only folder, has a clearer
+  message.
