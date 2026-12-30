@@ -181,6 +181,33 @@ func TestRun_UnevenCSVFailsWithoutOutput(t *testing.T) {
 	}
 }
 
+// The rule replaces the source after the transform has read it.
+func TestRun_CSVReplacedDuringRun(t *testing.T) {
+	for now, wantErr := range map[string]bool{
+		"SELECT 2 AS b, 1 AS a":                       true,
+		"SELECT 1 AS a, 2 AS b UNION ALL SELECT 3, 4": false, // rows added at the end
+	} {
+		dir := t.TempDir()
+		in, out := filepath.Join(dir, "in.csv"), filepath.Join(dir, "out.csv")
+		if err := os.WriteFile(in, []byte("a,b\n1,2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runner.Run(&config.Pipeline{
+			Name:      t.Name(),
+			Sources:   []config.Source{{Name: "src", Type: "csv", Path: in}},
+			Transform: "SELECT * FROM src",
+			Validate:  []config.Assertion{{Name: "replace", SQL: "COPY (" + now + ") TO '" + in + "' (FORMAT csv, HEADER)"}},
+			Output:    config.Output{Type: "csv", Path: out},
+		})
+		if wantErr != (err != nil && strings.Contains(err.Error(), "changed during the run")) {
+			t.Errorf("%s: error = %v, want one about a change: %v", now, err, wantErr)
+		}
+		if _, err := os.Stat(out); os.IsNotExist(err) != wantErr {
+			t.Errorf("%s: stat output: %v, want no file: %v", now, err, wantErr)
+		}
+	}
+}
+
 func TestRun_HeaderOnlyCSV(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.csv")
 	runFile(t, "csv", testdataPath("files/header_only.csv"), "SELECT * FROM src", "csv", out, 0)

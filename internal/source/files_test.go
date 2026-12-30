@@ -73,6 +73,12 @@ func TestCSV_Loads(t *testing.T) {
 		"header only":               {"a,b\n", "a,b: "},
 		"values that start with #":  {"id,tag\n#1,x\n#2,y\n3,z\n", "id,tag: #1,x / #2,y / 3,z"},
 		"empty cells":               {"a,b\n,\n1,2\n", "a,b: NULL,NULL / 1,2"},
+		"repeated and empty names":  {"a,a,A,,\" b \"\n1,2,3,4,5\n", "a,a_1,A_2,column3,b: 1,2,3,4,5"},
+		"names with quotes":         {"it's,\"a\"\"b\",select\n1,2,3\n", "it's,a\"b,select: 1,2,3"},
+		"name with a zero byte":     {"a,b\x00c\n1,2\n", "a,b\x00c: 1,2"},
+		"CR":                        {"a,b\r1,x\r2,y\r", "a,b: 1,x / 2,y"},
+		"doubled quotes":            {"a,b\n1,\"say \"\"hi\"\"\"\n", "a,b: 1,say \"hi\""},
+		"day before month":          {"a,b,c\n1,31/01/2024,31.01.2024 10:30:00\n", "a,b,c: 1,2024-01-31,2024-01-31 10:30:00"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := readFile(t, "csv", "in.csv", c.content, nil)
@@ -289,6 +295,175 @@ func TestFile_LateValuesAreKept(t *testing.T) {
 				t.Errorf("%d values, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, tc.want)
 			}
 		})
+	}
+}
+
+// Each timestamp column is checked for time zones by itself.
+func TestCSV_TimeZoneInOneColumn(t *testing.T) {
+	const early = 30_000
+	content := "a,b,c\n" + strings.Repeat("2024-01-01 10:00:00,2024-01-01 10:00:00,2024-01-01 10:00:00\n", early) +
+		"2024-01-01T11:00:00,2024-01-01 11:00:00+05,2024-01-01T11:00:00\n"
+	got, err := readFile(t, "csv", "in.csv", content, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "2024-01-01 11:00:00,2024-01-01 11:00:00+05,2024-01-01 11:00:00"
+	if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != want {
+		t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, want)
+	}
+}
+
+// DuckDB takes about 30 ms to detect the format of a file, even a small one. Every
+// read_csv_auto statement does it, and so does read_csv without auto_detect = false.
+func TestCSV_FormatIsDetectedOnce(t *testing.T) {
+	eng, err := engine.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "in.csv")
+	if err := os.WriteFile(path, []byte("a,b,c\n1,2024-01-01T10:00:00,2024-01-01T10:00:00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	const reads = "SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'in.csv') AND "
+	if n, err := eng.ScalarInt64(reads + "NOT contains(message, 'auto_detect = false')"); err != nil || n != 1 {
+		t.Errorf("%d statements detect the format, error %v, want 1", n, err)
+	}
+	if n, err := eng.ScalarInt64(reads + "contains(message, 'regexp_matches(\"')"); err != nil || n != 1 {
+		t.Errorf("%d statements look for time zones, error %v, want 1 for both columns", n, err)
+	}
+	if n, err := eng.ScalarInt64(reads + "contains(message, 'FROM sniff_csv(') AND NOT contains(message, 'sample_size = ')"); err != nil || n != 0 {
+		t.Errorf("%d statements leave the sample size to DuckDB, error %v, want 0", n, err)
+	}
+	// The view is read again by every query on it.
+	view, err := eng.ScalarString("SELECT sql FROM duckdb_views() WHERE view_name = 'src'")
+	if err != nil || !strings.Contains(view, "auto_detect") {
+		t.Errorf("the view detects the format again: %s, error %v", view, err)
+	}
+}
+
+// DuckDB reads a CSV file through a buffer of about 30 MB. If each source kept one
+// until the transform ended, a transform over 100 small files would need 5 GB.
+func TestCSV_ManySmallSourcesNeedLittleMemory(t *testing.T) {
+	eng, err := engine.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	if err := eng.Exec("SET memory_limit = '300MB'"); err != nil {
+		t.Fatal(err)
+	}
+	var reads, want []string
+	for i := range 20 {
+		name := fmt.Sprintf("s%d", i)
+		path := filepath.Join(t.TempDir(), name+".csv")
+		if err := os.WriteFile(path, fmt.Appendf(nil, "id,v\n%d,a\n%d,b\n", i, i+100), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.Register(eng, config.Source{Name: name, Type: "csv", Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		reads = append(reads, "SELECT id, v FROM "+name)
+		want = append(want, fmt.Sprintf("%da %db", i, i+100))
+	}
+	if err := eng.Materialize("result", strings.Join(reads, " UNION ALL ")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ScalarString("SELECT string_agg(id || v, ' ') FROM result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != strings.Join(want, " ") {
+		t.Errorf("got %s, want %s", got, strings.Join(want, " "))
+	}
+}
+
+// DuckDB tries each escape character unless it is told which one to use. It is told
+// only if the file has nothing to escape.
+func TestCSV_EscapeIsDetectedOnlyIfUsed(t *testing.T) {
+	for content, c := range map[string]struct {
+		want     string
+		detected bool
+	}{
+		"a,b\n1,it's\n":                                              {"a,b: 1,it's", false},
+		"a,b\n1,\"x\"\"y\"\n":                                        {`a,b: 1,x"y`, true},
+		"a,b\n1,\"x\\\"y\"\n2,z\n":                                   {`a,b: 1,x"y / 2,z`, true},
+		"a,b\n1,\"x'\"y\"\n2,z\n":                                    {`a,b: 1,x"y / 2,z`, true},
+		"a|b,c,d\n1|2,\"x\" \"y\",5\n3|4,p,6\n":                      {"a|b,c,d: 1|2,x y,5 / 3|4,p,6", true},
+		"id,name,height\n1,\"Smith\" \"Jr\",5\n2,Jones,6\n3,Lee,7\n": {"id,name,height: 1,Smith Jr,5 / 2,Jones,6 / 3,Lee,7", true},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "in.csv")
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := readPath(t, "csv", path, nil); err != nil || got != c.want {
+				t.Errorf("got %q, error %v, want %q", got, err, c.want)
+			}
+			eng, err := engine.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+				t.Fatal(err)
+			}
+			n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'FROM sniff_csv(') AND contains(message, 'in.csv') AND NOT contains(message, 'escape = ')")
+			if err != nil || (n > 0) != c.detected {
+				t.Errorf("%d statements detect the escape character, error %v, want any: %v", n, err, c.detected)
+			}
+		})
+	}
+}
+
+func TestWatch(t *testing.T) {
+	const start = "a,b\n1,2\n"
+	for name, c := range map[string]struct {
+		now     string
+		changed bool
+	}{
+		"the same":         {start, false},
+		"rows added":       {start + "3,4\n", false},
+		"columns swapped":  {"b,a\n2,1\n", true},
+		"a column renamed": {"a,c\n1,2\n", true},
+		"a column added":   {"a,b,c\n1,2,3\n", true},
+		"CRLF":             {"a,b\r\n1,2\r\n", true},
+		"emptied":          {"", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "in.csv")
+			if err := os.WriteFile(path, []byte(start), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			check := source.Watch(config.Source{Name: "src", Type: "csv", Path: path})
+			if err := os.WriteFile(path, []byte(c.now), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := check(); (err != nil) != c.changed {
+				t.Errorf("error = %v, want one: %v", err, c.changed)
+			}
+		})
+	}
+}
+
+// A file this long is detected only once, so that has to cover all of its rows.
+func TestCSV_LateValueWithinTheSample(t *testing.T) {
+	const early = 15_000
+	got, err := readFile(t, "csv", "in.csv", "a,b\n"+strings.Repeat("1,x\n", early)+"1.5,x\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != "1.5,x" {
+		t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, "1.5,x")
 	}
 }
 
