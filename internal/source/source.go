@@ -497,6 +497,7 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	if err != nil {
 		return fmt.Errorf("source %q: postgres connection failed: %w", s.Name, err)
 	}
+	conn = silentServer(conn) + conn
 	for _, stmt := range []string{"INSTALL postgres", "LOAD postgres"} {
 		if err := eng.Exec(stmt); err != nil {
 			return fmt.Errorf("source %q: load postgres extension: %w", s.Name, err)
@@ -613,6 +614,28 @@ func splitDSN(dsn string) (string, map[string]string, error) {
 		}
 	}
 	return conn, passwords, nil
+}
+
+// silentServer returns settings that give up on a server that is gone. They go
+// before conn, from splitDSN, because the last of two equal settings wins.
+// By default Postgres clients wait forever for a server to accept a login, and
+// over 2 hours for one that disappears during a read. These allow 30 seconds for
+// each host, which is enough for one that has to wake up, and about 5 minutes
+// without a sign of life from the server's machine. The keepalives notice that
+// while waddler waits for data, and tcp_user_timeout (Linux only) after it sends.
+// A service file may set them too, and settings here would override it, so
+// nothing is added when one is in use.
+func silentServer(conn string) string {
+	// A quote inside a value has a backslash before it, so this cannot match one.
+	inDSN := strings.Contains(" "+conn, " service='")
+	if _, ok := os.LookupEnv("PGSERVICE"); ok || inDSN {
+		return ""
+	}
+	settings := "keepalives_idle='60' keepalives_interval='30' keepalives_count='8' tcp_user_timeout='300000' "
+	if _, ok := os.LookupEnv("PGCONNECT_TIMEOUT"); !ok {
+		settings += "connect_timeout='30' "
+	}
+	return settings
 }
 
 // registerMotherDuck reads from a MotherDuck cloud table. The ATTACH alias is

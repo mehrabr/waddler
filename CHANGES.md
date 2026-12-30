@@ -190,3 +190,23 @@ Some of these pipelines ran before but lost rows without saying so.
 - **The roadmap is gone**, because it was a plan to extend the hub.
 - MotherDuck appends no longer retry when several clients create the same table
   at once. That was added for the hub.
+
+---
+
+# Scheduling
+
+- **`waddler serve` skips a run that is due while another is still going.**
+  Before, it started a second run beside the first, and then a third. They used
+  up the memory and could leave a corrupt output file. The log says how long the
+  current run has taken.
+- **A run holds back later ones for one hour.** The first run due after that
+  starts beside it, with a warning, so a stuck run cannot stop the schedule for
+  good. Runs that take more than an hour can still overlap.
+- **A Postgres server that accepts a connection but never answers fails after 30
+  seconds.** Before, the run waited forever. `connect_timeout` in the DSN,
+  `PGCONNECT_TIMEOUT` and service files still decide when they are used.
+- **A Postgres server that disappears during a read fails after about 5
+  minutes** on Linux, and may take longer elsewhere. Before, it took over 2
+  hours during a read. A server or proxy that freezes while
+  its machine still answers is not noticed; the one-hour limit covers that case.
+  See "Scheduling" in the README.
