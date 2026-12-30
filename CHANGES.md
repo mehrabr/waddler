@@ -194,16 +194,16 @@ Some of these pipelines ran before but lost rows without saying so.
 
 # JSON types are detected once per run
 
-- **DuckDB reads a JSON file once to detect its types**, not again each time the
-  transform uses the source. The types and values are the same as before.
-- These files are still read each time: up to 32 MB; `.gz` and `.zst`;
-  listed after a Postgres or MotherDuck source; rows that are not objects; dates
-  inside another object or list, or not written as `2024-01-31` or
-  `2024-01-31 10:30:00`; keys that differ only in case, or are empty; and files
-  that start with rows much shorter or longer than the rest.
-- **What can change, for files over 32 MB only:** any result that depends on an order
-  the transform does not set, such as rows after a join, `GROUP BY` or `DISTINCT ON`,
-  `list()` or `first()`, and ties in `ORDER BY ... LIMIT`; and the last digits of a
-  sum or average of decimals. These can also differ from run to run. Rows of a plain
-  `SELECT` or filter keep the order of the file. DuckDB's estimate of the number of
-  rows is now closer, so it can plan the work differently.
+- **DuckDB reads a JSON file over 32 MB once to detect its types**, not again each
+  time the transform uses the source.
+- **Results stay the same.** Values, types, the order of rows and the last digits of
+  a sum come out as before. DuckDB never fixed the order of rows without `ORDER BY`
+  when it uses several threads, and still does not.
+- These files are still read each time: up to 32 MB; `.gz` and `.zst`; listed after
+  a Postgres or MotherDuck source; without a line break after the last row, unless
+  the file is an array; rows that are not objects; dates inside another object or
+  list, or not written as `2024-01-31` or `2024-01-31 10:30:00`; and keys that
+  differ only in case, or are empty.
+- So is every JSON file if the transform or a check has a join, `EXCEPT`,
+  `INTERSECT`, a sample, or a subquery inside an expression, such as
+  `WHERE id IN (SELECT ...)`. `UNION`, `WITH` and `FROM (SELECT ...)` are fine.

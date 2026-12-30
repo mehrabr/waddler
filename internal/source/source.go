@@ -72,7 +72,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
-	if s.Type == "json" && info.Size() > largeJSON && !packedFile.MatchString(s.Path) {
+	if s.Type == "json" && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && noJoins(eng, s.SQL) && endsLine(s.Path) {
 		if err := fixJSONTypes(eng, s.Name, path); err != nil {
 			return fmt.Errorf("source %q: %w", s.Name, err)
 		}
@@ -278,18 +278,60 @@ var isoValue = map[string]string{
 	"TIMESTAMP": `\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d{1,6})?Z?`,
 }
 
-// DuckDB works out the number of rows from the packed size, and from the start of
-// the file that number is far too small. A join can then run out of memory.
+// DuckDB reads a small packed file on one thread, but not with the types written out.
 var packedFile = regexp.MustCompile(`(?i)\.(gz|zst)$`)
 
-// Up to this size DuckDB reads a file in one piece and on one thread. It then knows
-// the number of rows, so the order of joined rows is fixed; do not change that.
+// Up to this size DuckDB reads a file in one piece and on one thread, so rows always
+// come in the same order. With the types written out it would use more threads.
 var largeJSON int64 = 32 << 20
 
+var numbered = regexp.MustCompile(`(?s)^(.*)_\d+$`)
+
+// endsLine reports whether the file ends with a line break or as an array. DuckDB can
+// read a last line without a break on a thread of its own, before the other lines.
+func endsLine(file string) bool {
+	f, err := os.Open(file)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	last := make([]byte, 1)
+	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
+		return false
+	}
+	_, err = f.Read(last)
+	return err == nil && (last[0] == '\n' || last[0] == ']')
+}
+
 var (
-	numbered = regexp.MustCompile(`(?s)^(.*)_\d+$`)
-	estimate = regexp.MustCompile(`"Estimated Cardinality": "(\d+)"`)
+	queryNode = regexp.MustCompile(`"type":"(\w+_NODE)"`)
+	fromTable = regexp.MustCompile(`"from_table":(?:\{"type":"(\w+)")?`)
+	otherSQL  = regexp.MustCompile(`"class":"SUBQUERY"|"setop_type":"(EXCEPT|INTERSECT)"|"sample":\{`)
 )
+
+// noJoins reports whether the statements surely have no join, going by DuckDB's own
+// parser. With the types written out DuckDB takes every JSON file for 42 rows, and
+// that number decides which side of a join it loads, and so the order of the rows.
+// DuckDB also makes joins from subqueries in expressions, EXCEPT and INTERSECT.
+func noJoins(eng *engine.Engine, statements []string) bool {
+	for _, sql := range statements {
+		parsed, err := eng.ScalarString("SELECT json_serialize_sql(" + sqlutil.QuoteLiteral(sql) + "::VARCHAR)::VARCHAR")
+		if err != nil || !strings.HasPrefix(parsed, `{"error":false`) || otherSQL.MatchString(parsed) {
+			return false
+		}
+		for _, node := range queryNode.FindAllStringSubmatch(parsed, -1) {
+			if node[1] != "SELECT_NODE" && node[1] != "SET_OPERATION_NODE" {
+				return false
+			}
+		}
+		for _, from := range fromTable.FindAllStringSubmatch(parsed, -1) {
+			if from[1] != "BASE_TABLE" && from[1] != "SUBQUERY" && from[1] != "EMPTY" {
+				return false
+			}
+		}
+	}
+	return len(statements) > 0
+}
 
 // fixJSONTypes replaces the view name of the JSON file path with one that has the
 // same columns and types written out. DuckDB would read the whole file to detect
@@ -319,7 +361,7 @@ func fixJSONTypes(eng *engine.Engine, name, path string) error {
 	for _, c := range columns {
 		names[strings.ToLower(c.Name)] = true
 	}
-	var selects, fields, texts []string // texts are the fields with dates as text
+	var types, texts []string // texts are the types with dates as text
 	odd := "false"
 	for i, c := range columns {
 		// DuckDB renames an empty key to C and its position, and the key A next to a to A_1.
@@ -327,50 +369,27 @@ func fixJSONTypes(eng *engine.Engine, name, path string) error {
 		if c.Name == fmt.Sprintf("C%d", i) || renamed != nil && names[renamed[1]] {
 			return nil
 		}
-		column := sqlutil.QuoteIdent(c.Name)
-		selects = append(selects, "r."+column+" AS "+column)
-		field, text := column+" "+c.Type, column+" "+c.Type
+		field := sqlutil.QuoteLiteral(c.Name) + ": "
+		types = append(types, field+sqlutil.QuoteLiteral(c.Type))
 		if iso := isoValue[c.Type]; iso != "" {
-			text = column + " VARCHAR"
-			odd += " OR NOT regexp_full_match(r." + column + ", '" + iso + "')"
+			texts = append(texts, field+"'VARCHAR'")
+			odd += " OR NOT regexp_full_match(" + sqlutil.QuoteIdent(c.Name) + ", '" + iso + "')"
 		} else if strings.Contains(c.Type, "DATE") || strings.Contains(c.Type, "TIMESTAMP") { // inside another type
 			return nil
 		}
-		fields, texts = append(fields, field), append(texts, text)
 	}
-	// Each row is read as one struct, r. With columns = {a: ..., b: ...} DuckDB would
-	// not look at the file first: it would take it for 42 rows when it plans a join,
-	// and read a small file on several threads, which changes the order of the rows.
-	read := func(fields []string) string {
-		return "read_json_auto(" + path + ", sample_size = 1, maximum_depth = 0, columns = {'r': " +
-			sqlutil.QuoteLiteral("STRUCT("+strings.Join(fields, ", ")+")") + "})"
+	read := func(columns []string) string {
+		return "read_json_auto(" + path + ", records = true, columns = {" + strings.Join(columns, ", ") + "})"
 	}
-	// Look at the first rows, which is quick, and then at all of them. If this fails,
-	// the first view reports the error, if the transform uses these columns.
-	var rows, odds int64
-	for _, from := range []string{"(SELECT r FROM " + read(texts) + " LIMIT 2048)", read(texts)} {
-		err := eng.QueryRow("SELECT count(*), count(*) FILTER (WHERE "+odd+") FROM "+from, &rows, &odds)
+	if len(texts) > 0 {
+		odds, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM " + read(texts) + " WHERE " + odd + " LIMIT 1)")
 		if err != nil || odds > 0 {
-			return nil
+			return nil // the view reports the error if the transform uses these columns
 		}
-	}
-	// DuckDB now estimates the number of rows from the length of the first 2048. If
-	// those are much shorter or longer than the rest, a join can need far more memory.
-	// Numbers that grow, such as an id, put the estimate up to 9% too high.
-	var key, plan string
-	if err := eng.QueryRow("EXPLAIN (FORMAT json) SELECT 1 FROM "+read(fields), &key, &plan); err != nil {
-		return nil
-	}
-	expected := estimate.FindStringSubmatch(plan)
-	if expected == nil {
-		return nil
-	}
-	if n, err := strconv.ParseInt(expected[1], 10, 64); err != nil || max(n-rows, rows-n) > rows/10 {
-		return nil
 	}
 	// This fails if a type has a key with no name, which DuckDB prints without quotes.
 	// The first view is then still there.
-	_ = eng.CreateView(name, "SELECT "+strings.Join(selects, ", ")+" FROM "+read(fields))
+	_ = eng.CreateView(name, "SELECT * FROM "+read(types))
 	return nil
 }
 

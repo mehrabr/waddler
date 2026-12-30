@@ -29,6 +29,8 @@ type Source struct {
 	Database string            `yaml:"database"` // motherduck
 	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
+
+	SQL []string `yaml:"-"` // the statements that read the source, for json
 }
 
 type Output struct {
