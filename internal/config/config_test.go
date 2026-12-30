@@ -107,6 +107,19 @@ output:
 	}
 }
 
+// DuckDB ignores case in names, so the second source would replace the first.
+func TestLoad_SourceNamesThatDifferInCase(t *testing.T) {
+	_, err := config.Load(writeTmp(t, `
+name: case
+sources: [{name: a, type: csv, path: a.csv}, {name: b, type: csv, path: b.csv}, {name: A, type: csv, path: c.csv}]
+transform: SELECT * FROM a
+output: {type: csv, path: out.csv}
+`))
+	if err == nil || !strings.Contains(err.Error(), `"a" and "A" differ only in case`) {
+		t.Errorf("error = %v, want one that names both sources", err)
+	}
+}
+
 func TestLoad_InvalidSourceName(t *testing.T) {
 	path := writeTmp(t, `
 name: badname
@@ -196,6 +209,23 @@ output:
 `)
 	if _, err := config.Load(path); err == nil {
 		t.Error("expected error: literal tokens in YAML must use ${VAR}")
+	}
+}
+
+func TestLoad_MotherDuckSource_Token(t *testing.T) {
+	for token, valid := range map[string]bool{"literal-secret-token": false, "${MOTHERDUCK_TOKEN}": true, "": true} {
+		_, err := config.Load(writeTmp(t, `
+name: md-source
+sources: [{name: s1, type: motherduck, table: t, token: "`+token+`"}]
+transform: SELECT * FROM s1
+output: {type: csv, path: out.csv}
+`))
+		if valid && err != nil {
+			t.Errorf("token %q: %v", token, err)
+		}
+		if !valid && (err == nil || !strings.Contains(err.Error(), "must reference an environment variable") || strings.Contains(err.Error(), token)) {
+			t.Errorf("token %q: error = %v", token, err)
+		}
 	}
 }
 

@@ -509,6 +509,18 @@ func TestJSON_NoticesAChangedFile(t *testing.T) {
 	}
 }
 
+func TestJSON_GoneBeforeTheTransform(t *testing.T) {
+	fixAllJSON(t)
+	eng := newEngine(t)
+	path := registerJSON(t, eng, "src", "in.json", "{\"a\":1}\n")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Refresh(); err == nil || !strings.HasPrefix(err.Error(), `source "src": `) || !strings.Contains(err.Error(), path) {
+		t.Errorf("error = %v, want one that names the source and the file", err)
+	}
+}
+
 // writeWithTime writes a file and gives it the modification time that like has.
 func writeWithTime(path, content, like string) error {
 	info, err := os.Stat(like)
@@ -727,8 +739,8 @@ func TestWatch(t *testing.T) {
 			if err := os.WriteFile(path, []byte(c.now), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if err := check(); (err != nil) != c.changed {
-				t.Errorf("error = %v, want one: %v", err, c.changed)
+			if err := check(); (err != nil) != c.changed || err != nil && !strings.HasPrefix(err.Error(), `source "src": `+path) {
+				t.Errorf("error = %v, want one that names the source and the file: %v", err, c.changed)
 			}
 		})
 	}
@@ -813,15 +825,17 @@ func TestCSV_PlainScanStopsAtTheStart(t *testing.T) {
 	}
 }
 
-// A file this long is detected only once, so that has to cover all of its rows.
-func TestCSV_LateValueWithinTheSample(t *testing.T) {
-	const early = 15_000
-	got, err := readFile(t, "csv", "in.csv", "a,b\n"+strings.Repeat("1,x\n", early)+"1.5,x\n", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != "1.5,x" {
-		t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, "1.5,x")
+// A shorter file is detected only once, so that has to cover all of its rows. DuckDB
+// reads 20,480 rows for it, so a file that is a little longer needs more.
+func TestCSV_LateValueNearTheEndOfTheSample(t *testing.T) {
+	for _, early := range []int{15_000, 20_500} {
+		got, err := readFile(t, "csv", "in.csv", "a,b\n"+strings.Repeat("1,x\n", early)+"1.5,x\n", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != "1.5,x" {
+			t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, "1.5,x")
+		}
 	}
 }
 

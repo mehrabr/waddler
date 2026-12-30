@@ -339,6 +339,29 @@ Some of these pipelines ran before but lost rows without saying so.
 
 ---
 
+# One clear error message
+
+- **An error is printed once, on stderr, as `Error: ...`.** Before, it came twice, with
+  the text on how to use the command in between. That text now appears only if the
+  command line is wrong, such as a missing file name or an unknown flag. The exit code
+  is still 1.
+- The second copy, a log line with `ERROR fatal err=`, is gone. A script that looks for
+  it should look for `Error:` or the exit code. Failed runs of `waddler serve` are
+  logged as before.
+- `waddler validate` prints its error on stderr too, not on stdout.
+- A source error names the source once: `source "a": file not found: ...`.
+- **Two sources whose names differ only in case, such as `a` and `A`, are refused.**
+  DuckDB ignores case in names, so the second replaced the first without an error, and
+  the transform read the wrong data.
+- **A rule whose SQL fails no longer hides the other rules.** The run still fails and
+  writes nothing, but reports every failing rule. Its line now starts with `✗ "name":`,
+  not `assertion "name":`. The rules after it now run too, so one of them can fail
+  because of it. The rules are listed in order, so look at the first one first.
+- A failing rule without a name is shown as `rule #2`, by its place in the file, not
+  as `""`.
+
+---
+
 # Dates such as 01/02/2024 in CSV files
 
 - **waddler now warns when DuckDB had to guess the order of day and month.** It reads

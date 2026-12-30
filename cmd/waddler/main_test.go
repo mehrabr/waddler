@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -239,6 +240,13 @@ func TestRun_FailureLeavesNoOutput(t *testing.T) {
 			[]string{"validation failed", `"row count": expected 2, got 3`}},
 		{"bad SQL", pipeline{transform: "SELECT no_such_column FROM donations"},
 			[]string{"transform error", "no_such_column"}},
+		{"bad SQL in a rule", pipeline{extra: rules("  - {name: typo, sql: SELECT no_such_column, expect: 1}")},
+			[]string{"validation failed", `"typo"`, "no_such_column"}},
+		{"bad SQL does not hide other rules", pipeline{extra: rules(rowCount("expect: 2"),
+			"  - {name: typo, sql: SELECT no_such_column, expect: 1}", zeroTotals("expect: 0"))},
+			[]string{`"row count": expected 2, got 3`, `"typo": `, "no_such_column", `"zero totals": expected 0, got 1`}},
+		{"rules without a name", pipeline{extra: rules("  - {sql: SELECT no_such_column, expect: 1}", "  - {sql: SELECT 1, expect: 2}")},
+			[]string{"✗ rule #1: ", "no_such_column", "✗ rule #2: expected 2, got 1"}},
 		{"missing source file", pipeline{donations: missingCSV},
 			[]string{`source "donations"`, "file not found: " + missingCSV}},
 		{"broken config", pipeline{transform: " "},
@@ -258,14 +266,15 @@ func TestRun_FailureLeavesNoOutput(t *testing.T) {
 	}
 }
 
-// Both paths fail for root too, unlike a read-only folder.
+// These paths fail for root too, unlike a read-only folder.
 func TestRun_UnwritableOutput(t *testing.T) {
 	file := writeFile(t, t.TempDir(), "not a folder")
 	tests := []struct {
 		name, output string
 	}{
-		{"parent is a file", filepath.Join(file, "totals.csv")}, // fails creating the folder
-		{"path is a folder", t.TempDir()},                       // fails in the export itself
+		{"parent is a file", filepath.Join(file, "totals.csv")},                    // found before the run
+		{"path is a folder", t.TempDir()},                                          // found before the run
+		{"name is too long", filepath.Join(t.TempDir(), strings.Repeat("x", 300))}, // fails in the export itself
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -304,11 +313,43 @@ func TestValidate_BrokenPipeline(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := waddler(t, "validate", tt.file)
 			r.wantExit(t, 1)
-			// Either stream: validate reports problems on stdout, unlike run.
-			output := r.stdout + r.stderr
-			wantContains(t, "output", output, tt.want)
-			if strings.Contains(output, "config is valid") {
-				t.Errorf("broken pipeline reported as valid:\n%s", output)
+			wantContains(t, "stderr", r.stderr, tt.want)
+			if r.stdout != "" {
+				t.Errorf("broken pipeline wrote to stdout: %q", r.stdout)
+			}
+		})
+	}
+}
+
+// An error is one line on stderr after the log. How to use a command is shown only if
+// the command line is wrong.
+func TestErrorIsPrintedOnce(t *testing.T) {
+	missing, _ := pipeline{donations: "absent.csv"}.write(t)
+	noTransform, _ := pipeline{transform: " "}.write(t)
+	const noTransformError = `pipeline "donor-totals" has no transform SQL`
+	const usage = "Usage:\n  waddler run [pipeline.yml]"
+	for _, tt := range []struct {
+		name        string
+		args        []string
+		want, usage string
+	}{
+		{"source", []string{"run", missing}, `❌ pipeline failed: runner: source "donations": file not found: absent.csv`, ""},
+		{"run", []string{"run", noTransform}, "❌ " + noTransformError, ""},
+		{"validate", []string{"validate", noTransform}, "❌ " + noTransformError, ""},
+		{"serve", []string{"serve", noTransform}, noTransformError, ""},
+		{"no argument", []string{"run"}, "accepts 1 arg(s), received 0", usage},
+		{"unknown flag", []string{"run", "--fast", missing}, "unknown flag: --fast", usage},
+		{"unknown command", []string{"fly"}, `unknown command "fly" for "waddler"`, "Run 'waddler --help' for usage."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := waddler(t, tt.args...)
+			r.wantExit(t, 1)
+			_, after, found := strings.Cut(r.stderr, "Error: "+tt.want+"\n")
+			if !found || strings.Count(r.stderr, tt.want) != 1 || r.stdout != "" {
+				t.Errorf("want %q once, on stderr\nstdout:\n%s\nstderr:\n%s", tt.want, r.stdout, r.stderr)
+			}
+			if !strings.HasPrefix(after, tt.usage) || tt.usage == "" && after != "" {
+				t.Errorf("after the error: %q, want %q", after, tt.usage)
 			}
 		})
 	}
@@ -463,6 +504,23 @@ func TestServe_RunsDoNotOverlap(t *testing.T) {
 	}
 }
 
+// The log is the only place where a failed scheduled run shows.
+func TestServe_LogsAFailedRun(t *testing.T) {
+	file, _ := pipeline{donations: "absent.csv", extra: `schedule: "@every 1s"`}.write(t)
+	log := &logFile{}
+	cmd := exec.Command(waddlerBin, "serve", file)
+	cmd.Dir, cmd.Stderr = t.TempDir(), log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	log.waitFor(t, "file not found: absent.csv", 1)
+	wantContains(t, "log", log.String(), "ERROR pipeline failed", "donations")
+}
+
 func TestSources_ListsTypes(t *testing.T) {
 	r := waddler(t, "sources")
 	r.wantExit(t, 0)
@@ -528,7 +586,7 @@ func TestRun_HomeFolderOutput(t *testing.T) {
 func TestRun_StdoutKeepsTheLog(t *testing.T) {
 	file, _ := pipeline{output: "/dev/stdout"}.write(t)
 	log := filepath.Join(t.TempDir(), "log")
-	cmd := exec.Command("sh", "-c", `"$0" run "$1" >"$2" 2>/dev/null && echo after >>"$2"`, waddlerBin, file, log)
+	cmd := exec.Command("sh", "-c", `{ "$0" run "$1" 2>/dev/null && echo after; } >>"$2"`, waddlerBin, file, log)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
@@ -551,6 +609,9 @@ func TestRun_StoppedRunLeavesNoSpillFolder(t *testing.T) {
 		return found
 	}
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		if signal.Ignored(sig) {
+			continue // the tests run under nohup, and so would waddler
+		}
 		file, _ := pipeline{transform: slow}.write(t)
 		cmd := exec.Command(waddlerBin, "run", file)
 		cmd.Dir = dir
@@ -578,5 +639,32 @@ func TestRun_StoppedRunLeavesNoSpillFolder(t *testing.T) {
 		if got := folders(""); len(got) != 0 {
 			t.Errorf("%v: left %q", sig, got)
 		}
+	}
+}
+
+// Under nohup a run goes on when the terminal is closed.
+func TestRun_NohupIsRespected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no nohup")
+	}
+	file, _ := pipeline{transform: "SELECT sum(sqrt(i)) AS n FROM range(1000000000000) r(i)"}.write(t)
+	dir, log := t.TempDir(), &logFile{}
+	cmd := exec.Command("sh", "-c", `trap "" HUP; exec "$0" run "$1"`, waddlerBin, file)
+	cmd.Dir, cmd.Stderr = dir, log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	log.waitFor(t, "running transform", 1)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	// Waddler removes this folder first when it stops.
+	if found, err := filepath.Glob(filepath.Join(dir, ".waddler-spill-*")); err != nil || len(found) != 1 {
+		t.Errorf("after the signal: found %q, error %v, want the folder of the run", found, err)
 	}
 }

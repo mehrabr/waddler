@@ -77,7 +77,8 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
 
 - **`name`** (required) — pipeline name, shown in logs and output.
 - **`sources`** (required) — one or more inputs. Each becomes a view named after
-  its `name`, which your transform queries directly.
+  its `name`, which your transform queries directly. Names that differ only in
+  case, such as `a` and `A`, are the same name in SQL, so they are refused.
 - **`transform`** (required) — a single SQL `SELECT` over the source views. It
   may end with a semicolon or a comment.
 - **`validate`** (optional) — data-quality rules run before the output is
@@ -202,8 +203,8 @@ validate:
 ```
 
 Supported checks: `expect` (exact), `expect_min`, `expect_max`. Each rule needs
-at least one. All failing
-rules are reported together.
+at least one. All failing rules are reported together, and a rule whose SQL has an
+error counts as failing.
 
 ### Scheduling
 
