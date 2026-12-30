@@ -339,6 +339,48 @@ Some of these pipelines ran before but lost rows without saying so.
 
 ---
 
+# One clear error message
+
+- **An error is printed once, on stderr, as `Error: ...`.** Before, it came twice, with
+  the text on how to use the command in between. That text now appears only if the
+  command line is wrong, such as a missing file name or an unknown flag. The exit code
+  is still 1.
+- The second copy, a log line with `ERROR fatal err=`, is gone. A script that looks for
+  it should look for `Error:` or the exit code. Failed runs of `waddler serve` are
+  logged as before.
+- `waddler validate` prints its error on stderr too, not on stdout.
+- A source error names the source once: `source "a": file not found: ...`.
+- **Two sources whose names differ only in case, such as `a` and `A`, are refused.**
+  DuckDB ignores case in names, so the second replaced the first without an error, and
+  the transform read the wrong data.
+- **A rule whose SQL fails no longer hides the other rules.** The run still fails and
+  writes nothing, but reports every failing rule. Its line now starts with `✗ "name":`,
+  not `assertion "name":`. The rules after it now run too, so one of them can fail
+  because of it. The rules are listed in order, so look at the first one first.
+- A failing rule without a name is shown as `rule #2`, by its place in the file, not
+  as `""`.
+
+---
+
+# Dates such as 01/02/2024 in CSV files
+
+- **waddler now warns when DuckDB had to guess the order of day and month.** It reads
+  `01/02/2024` as 1 February if no day in the file is above 12, and as 2 January once
+  the file also has `01/13/2024` near its start. So a daily export could change its meaning from one
+  day to the next. `01/02/24` is read as 24 February 2001. The warning comes once per
+  source, only if every value fits another order too and would give another date.
+  It lists each order that fits as a line to copy into `options`.
+- **New CSV options `dateformat` and `timestampformat` state the format**, such as
+  `"%m/%d/%Y"`. A format without a day, month or year, such as `MM/DD/YYYY`, is refused.
+  waddler warns if no column was read with a stated format.
+- Without the options every value and type is as before. A file whose dates fit more
+  than one order is read once more for each other order, to check all its rows, and
+  again if its timestamps do too. Other files take no longer.
+- JSON files have no such warning or option. There DuckDB reads `01-02-2024` as
+  1 February even in a column that also has `01-13-2024`, which it reads as 13 January.
+
+---
+
 # One reading statement for the transform and each check
 
 - **A transform can no longer run other statements.** Text such as

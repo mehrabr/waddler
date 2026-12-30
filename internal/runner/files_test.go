@@ -42,6 +42,21 @@ func TestRun_CSVToCSV(t *testing.T) {
 	})
 }
 
+// The name of the output says how it is packed, not the name it is written under first.
+func TestRun_PackedCSV(t *testing.T) {
+	for name, magic := range map[string]string{"out.csv.gz": "\x1f\x8b", "out.csv.zst": "\x28\xb5\x2f\xfd"} {
+		out := filepath.Join(t.TempDir(), name)
+		runFile(t, "csv", testdataPath("files/contacts.csv"), "SELECT id FROM src ORDER BY id", "csv", out, 5)
+		if got, err := os.ReadFile(out); err != nil || !strings.HasPrefix(string(got), magic) {
+			t.Errorf("%s starts with %.4q, error %v, want %q", name, got, err, magic)
+		}
+		compare(t, name, queryTable(t, "SELECT id FROM read_csv("+quote(out)+")"), table{
+			columns: []string{"id"}, types: []string{"BIGINT"},
+			rows: [][]any{{int64(1)}, {int64(2)}, {int64(3)}, {int64(4)}, {int64(5)}},
+		})
+	}
+}
+
 func TestRun_CSVToParquet(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "out.parquet")
 	runFile(t, "csv", testdataPath("files/contacts.csv"), "SELECT * FROM src ORDER BY id", "parquet", out, 5)

@@ -77,7 +77,8 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
 
 - **`name`** (required) — pipeline name, shown in logs and output.
 - **`sources`** (required) — one or more inputs. Each becomes a view named after
-  its `name`, which your transform queries directly.
+  its `name`, which your transform queries directly. Names that differ only in
+  case, such as `a` and `A`, are the same name in SQL, so they are refused.
 - **`transform`** (required) — a single SQL `SELECT` over the source views. It
   may end with a semicolon or a comment. A second statement fails.
 - **`validate`** (optional) — data-quality rules run before the output is
@@ -90,7 +91,7 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
 
 | type | required fields | notes |
 |------|-----------------|-------|
-| `csv` | `path` | local CSV; optional `options`: `skip`, `comment`, `delim` (see below) |
+| `csv` | `path` | local CSV; optional `options`: `skip`, `comment`, `delim`, `dateformat`, `timestampformat` (see below) |
 | `json` | `path` | local JSON |
 | `parquet` | `path` | local Parquet |
 | `postgres` | `dsn`, `table` | `dsn` may use `${VAR}`; optional `options.schema` (default `public`) |
@@ -113,6 +114,8 @@ sources:
       skip: 2          # lines above the header
       comment: "#"     # one character
       delim: "\t"      # one character or \t
+      dateformat: "%m/%d/%Y"                 # 01/02/2024 is 2 January
+      timestampformat: "%m/%d/%Y %H:%M:%S"   # the same for dates with a time
 ```
 
 - `skip` is the number of lines above the header.
@@ -125,6 +128,25 @@ sources:
 - A `.csv.gz` or `.csv.zst` file that is cut off or corrupt fails.
 - The run fails if another program replaces the file during it. Rows added at the
   end are usually fine, but the run can fail if they use quotes differently.
+- State `dateformat` and `timestampformat` unless the file has dates such as
+  2024-01-02. Without them DuckDB guesses the order from the values: it reads
+  `01/02/2024` as 1 February if no day in the file is above 12, but as 2
+  January if one of the first 2,000 rows is `01/13/2024`, and as text if only a
+  later row is. It reads `01/02/24` as 24 February 2001, and `01/02/24 10:30`,
+  without seconds, as 24 February of the year 1.
+- The log has a warning when every value fits another order too. It names the
+  file, the columns and the format that was used, and has lines to copy into
+  `options`: `to_keep` for the same dates, and `to_change` for each other order
+  that fits. There is no warning for the year 1.
+- The formats use DuckDB's codes, such as `%d`, `%m`, `%b` (Jan), `%Y`, `%y`
+  (two digits), `%H`, `%I` with `%p` (AM or PM), `%M` and `%S`. Each applies to
+  all columns of the file. A column with a value that does not fit is not read
+  with it, and is usually text. The log has a warning if no column was read
+  with it. Use `%y` for years of two digits: `%Y` reads 24 as the year 24.
+- Beside another `dateformat`, a column of dates such as `2024-01-02` becomes a
+  timestamp at midnight, with a time zone if `timestampformat` is stated too. Beside another `timestampformat`, times such as
+  `2024-01-02 03:04:05` get a time zone. With `%z` in the format, times are
+  converted to UTC.
 - Column types come from the whole file. One `n/a` in a column of numbers makes
   the whole column text. Add a `validate` rule if a column must be numeric.
 - A column of whole numbers that also has decimals, or numbers of more than 19
@@ -183,8 +205,8 @@ validate:
 The SQL must be one statement that only reads, such as a `SELECT`.
 
 Supported checks: `expect` (exact), `expect_min`, `expect_max`. Each rule needs
-at least one. All failing
-rules are reported together.
+at least one. All failing rules are reported together, and a rule whose SQL has an
+error counts as failing.
 
 ### Run only files you trust
 
