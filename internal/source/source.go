@@ -24,6 +24,19 @@ import (
 
 // Register makes a source available to the transform as a view named s.Name.
 func Register(eng *engine.Engine, s config.Source) error {
+	return named(s, register(eng, s))
+}
+
+// named adds the name of the source to an error. Only the functions that are called
+// from outside this package do it, so that an error has the name once.
+func named(s config.Source, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("source %q: %w", s.Name, err)
+}
+
+func register(eng *engine.Engine, s config.Source) error {
 	switch s.Type {
 	case "csv":
 		return registerFile(eng, s, "read_csv")
@@ -36,7 +49,7 @@ func Register(eng *engine.Engine, s config.Source) error {
 	case "motherduck":
 		return registerMotherDuck(eng, s)
 	default:
-		return fmt.Errorf("source: unknown type %q", s.Type)
+		return fmt.Errorf("unknown type %q", s.Type)
 	}
 }
 
@@ -51,11 +64,9 @@ func Check(s config.Source) error {
 	case "postgres":
 		_, err = expandDSN(s)
 	case "motherduck":
-		if _, err = motherduckToken(s.Token); err != nil {
-			err = fmt.Errorf("source %q: %w", s.Name, err)
-		}
+		_, err = motherduckToken(s.Token)
 	}
-	return err
+	return named(s, err)
 }
 
 // checkPath takes a path as a name, never as a pattern or an address.
@@ -63,11 +74,11 @@ func checkPath(s config.Source) error {
 	info, err := os.Stat(s.Path)
 	switch {
 	case os.IsNotExist(err):
-		return fmt.Errorf("source %q: file not found: %s", s.Name, s.Path)
+		return fmt.Errorf("file not found: %s", s.Path)
 	case s.Type == "parquet" && err != nil:
-		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
+		return fmt.Errorf("%s: %w", s.Path, err)
 	case s.Type != "parquet" && err == nil && info.IsDir():
-		return fmt.Errorf("source %q: %s: this is a directory; name one file", s.Name, s.Path)
+		return fmt.Errorf("%s: this is a directory; name one file", s.Path)
 	}
 	return nil
 }
@@ -89,7 +100,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	args := path
 	for key := range s.Options {
 		if s.Type != "csv" {
-			return fmt.Errorf("source %q: option %q is not supported for %s", s.Name, key, s.Type)
+			return fmt.Errorf("option %q is not supported for %s", key, s.Type)
 		}
 	}
 	info, err := os.Stat(s.Path)
@@ -106,16 +117,16 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 		args += wholeFile
 	}
 	if err != nil {
-		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
+		return fmt.Errorf("%s: %w", s.Path, err)
 	}
 	view := fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)
 	if err := eng.CreateView(s.Name, view); err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
+		return err
 	}
 	if large && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
 		fixed, err := fixJSONTypes(eng, s.Name, path)
 		if err != nil {
-			return fmt.Errorf("source %q: %w", s.Name, err)
+			return err
 		}
 		if fixed {
 			eng.OnChange(func() error {
@@ -123,10 +134,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 					return nil
 				}
 				changed = func() bool { return false } // from now on DuckDB detects the types each time
-				if err := eng.CreateView(s.Name, view); err != nil {
-					return fmt.Errorf("source %q: %w", s.Name, err)
-				}
-				return nil
+				return named(s, eng.CreateView(s.Name, view))
 			}, func() error {
 				if changed() {
 					return errChanged(s)
@@ -475,7 +483,7 @@ func Watch(s config.Source) (check func() error) {
 }
 
 func errChanged(s config.Source) error {
-	return fmt.Errorf("source %q: %s changed during the run; run the pipeline again", s.Name, s.Path)
+	return named(s, fmt.Errorf("%s changed during the run; run the pipeline again", s.Path))
 }
 
 func fileStart(file string) ([]byte, error) {
@@ -809,10 +817,10 @@ func readEnds(file string, each func([]byte)) (first, last byte, err error) {
 // SQL text and connection strings in errors, view definitions and its catalog.
 func registerPostgres(eng *engine.Engine, s config.Source) error {
 	if s.DSN == "" {
-		return fmt.Errorf("source %q: postgres requires a 'dsn' field", s.Name)
+		return fmt.Errorf("postgres requires a 'dsn' field")
 	}
 	if s.Table == "" {
-		return fmt.Errorf("source %q: postgres requires a 'table' field", s.Name)
+		return fmt.Errorf("postgres requires a 'table' field")
 	}
 	dsn, err := expandDSN(s)
 	if err != nil {
@@ -820,12 +828,12 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	conn, passwords, err := splitDSN(dsn)
 	if err != nil {
-		return fmt.Errorf("source %q: postgres connection failed: %w", s.Name, err)
+		return fmt.Errorf("postgres connection failed: %w", err)
 	}
 	conn = silentServer(conn) + conn
 	for _, stmt := range []string{"INSTALL postgres", "LOAD postgres"} {
 		if err := eng.Exec(stmt); err != nil {
-			return fmt.Errorf("source %q: load postgres extension: %w", s.Name, err)
+			return fmt.Errorf("load postgres extension: %w", err)
 		}
 	}
 	alias := sqlutil.QuoteIdent("pg_" + s.Name)
@@ -835,14 +843,14 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		args = append(args, value)
 	}
 	if err := eng.Exec("CREATE TEMPORARY SECRET "+alias+" (TYPE postgres"+params+")", args...); err != nil {
-		return fmt.Errorf("source %q: create postgres secret: %w", s.Name, err)
+		return fmt.Errorf("create postgres secret: %w", err)
 	}
 	attachSQL := fmt.Sprintf("ATTACH %s AS %s (TYPE postgres, SECRET %s, READ_ONLY)", sqlutil.QuoteLiteral(conn), alias, alias)
 	if err := eng.Exec(attachSQL); err != nil {
 		if strings.Contains(err.Error(), "invalid connection option") { // may be passwd=..., or part of a password
 			err = errors.New("the dsn has an option Postgres does not know; " + quoteHint)
 		}
-		return fmt.Errorf("source %q: postgres connection failed: %w", s.Name, err)
+		return fmt.Errorf("postgres connection failed: %w", err)
 	}
 	schema := s.Options["schema"]
 	if schema == "" {
@@ -861,15 +869,12 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		casts, err = eng.ScalarString(enums)
 	}
 	if err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
+		return err
 	}
 	if casts != "" {
 		casts = " REPLACE (" + casts + ")"
 	}
-	if err := eng.CreateView(s.Name, "SELECT *"+casts+" FROM "+table); err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
-	}
-	return nil
+	return eng.CreateView(s.Name, "SELECT *"+casts+" FROM "+table)
 }
 
 // readLargeRanges returns the result of the enums query, and sets how many pages of
@@ -908,7 +913,7 @@ func expandDSN(s config.Source) (string, error) {
 		if bareDollar.MatchString(s.DSN) { // err may name part of a password like pa$word
 			err = errors.New("the dsn has a '$' outside ${VAR}, or an unset variable; put the whole dsn in one variable")
 		}
-		return "", fmt.Errorf("source %q: %w", s.Name, err)
+		return "", err
 	}
 	return dsn, nil
 }
@@ -1017,11 +1022,11 @@ func silentServer(conn string) string {
 // MOTHERDUCK_TOKEN environment variable.
 func registerMotherDuck(eng *engine.Engine, s config.Source) error {
 	if s.Table == "" {
-		return fmt.Errorf("source %q: motherduck requires a 'table' field", s.Name)
+		return fmt.Errorf("motherduck requires a 'table' field")
 	}
 	token, err := motherduckToken(s.Token)
 	if err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
+		return err
 	}
 	dbName := s.Database
 	if dbName == "" {
@@ -1031,7 +1036,7 @@ func registerMotherDuck(eng *engine.Engine, s config.Source) error {
 	conn := fmt.Sprintf("md:%s?motherduck_token=%s", dbName, token)
 	attachSQL := fmt.Sprintf("ATTACH %s AS %s", sqlutil.QuoteLiteral(conn), sqlutil.QuoteIdent(alias))
 	if err := eng.Exec(attachSQL); err != nil {
-		return fmt.Errorf("source %q: attach motherduck (check token and database name): %w", s.Name, err)
+		return fmt.Errorf("attach motherduck (check token and database name): %w", err)
 	}
 	selectSQL := fmt.Sprintf("SELECT * FROM %s.%s", sqlutil.QuoteIdent(alias), sqlutil.QuoteIdent(s.Table))
 	return eng.CreateView(s.Name, selectSQL)

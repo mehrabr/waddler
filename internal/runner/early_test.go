@@ -36,21 +36,21 @@ func TestRun_ReportsSimpleMistakesFirst(t *testing.T) {
 		want   string
 	}{
 		{"csv", config.Source{Type: "csv", Path: absent}, csvTo(old),
-			`runner: source "last": source "last": file not found: ` + absent},
+			`runner: source "last": file not found: ` + absent},
 		{"json", config.Source{Type: "json", Path: absent}, csvTo(old),
-			`runner: source "last": source "last": file not found: ` + absent},
+			`runner: source "last": file not found: ` + absent},
 		{"parquet", config.Source{Type: "parquet", Path: absent}, csvTo(old),
-			`runner: source "last": source "last": file not found: ` + absent},
+			`runner: source "last": file not found: ` + absent},
 		{"parquet pattern", config.Source{Type: "parquet", Path: absent + "*.parquet"}, csvTo(old),
-			`runner: source "last": source "last": file not found: ` + absent + "*.parquet"},
+			`runner: source "last": file not found: ` + absent + "*.parquet"},
 		{"directory", config.Source{Type: "csv", Path: dir}, csvTo(old),
-			`runner: source "last": source "last": ` + dir + ": this is a directory; name one file"},
+			`runner: source "last": ` + dir + ": this is a directory; name one file"},
 		{"dsn", config.Source{Type: "postgres", DSN: "${WADDLER_TEST_UNSET}", Table: "t"}, csvTo(old),
-			`runner: source "last": source "last": environment variable "WADDLER_TEST_UNSET" is not set`},
+			`runner: source "last": environment variable "WADDLER_TEST_UNSET" is not set`},
 		{"dollar in password", config.Source{Type: "postgres", DSN: "password=pa$SEKRET", Table: "t"}, csvTo(old),
-			`runner: source "last": source "last": the dsn has a '$' outside ${VAR}, or an unset variable; put the whole dsn in one variable`},
+			`runner: source "last": the dsn has a '$' outside ${VAR}, or an unset variable; put the whole dsn in one variable`},
 		{"source token", config.Source{Type: "motherduck", Table: "t"}, csvTo(old),
-			`runner: source "last": source "last": set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field`},
+			`runner: source "last": set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field`},
 		{"output token", config.Source{Type: "csv", Path: good},
 			config.Output{Type: "motherduck", Table: "t", Token: "${WADDLER_TEST_UNSET}"},
 			`runner: output: motherduck output: environment variable "WADDLER_TEST_UNSET" is not set`},
@@ -59,7 +59,7 @@ func TestRun_ReportsSimpleMistakesFirst(t *testing.T) {
 		{"output is a directory", config.Source{Type: "csv", Path: good}, csvTo(dir),
 			"runner: output: loader: " + dir + " is a directory; name one file"},
 		// Without a simple mistake the broken source is reported, and no folder is made.
-		{"none", config.Source{Type: "csv", Path: good}, csvTo(filepath.Join(dir, "new", "out.csv")), `runner: source "broken"`},
+		{"none", config.Source{Type: "csv", Path: good}, csvTo(filepath.Join(dir, "new", "out.csv")), `runner: source "broken": ` + broken.Path},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

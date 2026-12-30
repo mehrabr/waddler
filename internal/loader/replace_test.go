@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/mehrabr/waddler/internal/config"
 )
 
 func fill(content string) func(string) error {
@@ -49,16 +51,64 @@ func TestReplaceFile(t *testing.T) {
 
 	// A second run that starts and ends during the first does not touch its file.
 	err = replaceFile(path, func(p string) error {
+		if err := fill("outer")(p); err != nil {
+			return err
+		}
 		if err := replaceFile(path, fill("inner")); err != nil {
 			return err
 		}
-		wantFiles(t, dir, map[string]string{"out.csv": "inner"})
-		return fill("outer")(p)
+		if got, err := os.ReadFile(path); err != nil || string(got) != "inner" {
+			t.Errorf("after the second run: %q, %v", got, err)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantFiles(t, dir, map[string]string{"out.csv": "outer"})
+}
+
+func TestReplaceFile_FailedRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.csv")
+	err := replaceFile(path, func(p string) error {
+		return errors.Join(fill("new")(p), os.Mkdir(path, 0o755))
+	})
+	if err == nil {
+		t.Error("no error, but the output is not there")
+	}
+}
+
+// These cannot be replaced by a rename, so the output goes straight to them.
+func TestReplaceFile_WritesDirectly(t *testing.T) {
+	// The folder stands for anything that is not a normal file, such as a named pipe.
+	folder, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"s3://bucket/out.csv", "file:/tmp/out.csv", "/dev/stdout", folder} {
+		if err := replaceFile(path, func(p string) error {
+			if p != path {
+				t.Errorf("%s: wrote to %s", path, p)
+			}
+			return errors.New("not written")
+		}); err == nil {
+			t.Errorf("%s: the error is lost", path)
+		}
+	}
+}
+
+// Write and DuckDB give these paths another meaning, so a file with such a name
+// says nothing about them.
+func TestCheck_AddressIsNotAPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for name, path := range map[string]string{"~": "~/out.csv", "s3:": "s3://bucket/out.csv"} {
+		if err := fill("")(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := Check(config.Output{Type: "csv", Path: path}); err != nil {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
 }
 
 func TestReplaceFile_KeepsLink(t *testing.T) {
