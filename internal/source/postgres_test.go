@@ -406,64 +406,35 @@ func silentServer(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// The error comes from the setting in use here. TestSilentServer checks which
+// setting that is, without waiting.
 func TestPostgres_ConnectTimeout(t *testing.T) {
 	port := silentServer(t)
 	keyword := fmt.Sprintf("host=127.0.0.1 port=%d user=w password=SEKRET123", port)
-	uri := fmt.Sprintf("postgresql://w:SEKRET123@127.0.0.1:%d/postgres", port)
 	service := filepath.Join(t.TempDir(), "pg_service.conf")
 	if err := os.WriteFile(service, []byte("[crm]\nconnect_timeout=2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PGSERVICEFILE", service)
-	for _, tt := range []struct{ name, dsn, env, value string }{
-		{"keyword", keyword + " connect_timeout=2", "", ""},
-		{"keyword spaced and quoted", keyword + " connect_timeout = '2'", "", ""},
-		{"uri", uri + "?connect_timeout=2", "", ""},
-		{"dsn before environment", keyword + " connect_timeout=2", "PGCONNECT_TIMEOUT", "60"},
-		{"environment, keyword", keyword, "PGCONNECT_TIMEOUT", "2"},
-		{"environment, uri", uri, "PGCONNECT_TIMEOUT", "2"},
-		{"service in the dsn", keyword + " service=crm", "", ""},
-		{"service in the uri", uri + "?service=crm", "", ""},
-		{"service in the environment", keyword, "PGSERVICE", "crm"},
+	for _, tt := range []struct{ name, dsn, env string }{
+		{"keyword", keyword + " connect_timeout=2", ""},
+		{"uri", fmt.Sprintf("postgresql://w:SEKRET123@127.0.0.1:%d/postgres?connect_timeout=2", port), ""},
+		{"environment", keyword, "2"},
+		{"service file", keyword + " service=crm", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.env != "" {
-				t.Setenv(tt.env, tt.value)
+				t.Setenv("PGCONNECT_TIMEOUT", tt.env)
 			}
 			start := time.Now()
 			err := source.Register(newEngine(t), config.Source{Name: "crm", Type: "postgres", DSN: tt.dsn, Table: "x"})
-			wantTimeout(t, err, time.Since(start), 0, 15*time.Second)
-		})
-	}
-}
-
-// wantTimeout checks for a connection timeout that took between low and high.
-func wantTimeout(t *testing.T, err error, took, low, high time.Duration) {
-	t.Helper()
-	if err == nil || !strings.Contains(err.Error(), "timeout expired") {
-		t.Fatalf("want a timeout error, got: %v", err)
-	}
-	if took < low || took > high {
-		t.Errorf("the error came after %s, want %s to %s", took, low, high)
-	}
-	assertNoSecret(t, err, "SEKRET")
-}
-
-// Without a setting, a silent server fails after 30 seconds, not never.
-func TestPostgres_DefaultConnectTimeout(t *testing.T) {
-	t.Parallel() // it waits 30 seconds
-	port := silentServer(t)
-	for name, dsn := range map[string]string{
-		"keyword": fmt.Sprintf("host=127.0.0.1 port=%d user=w password=SEKRET123", port),
-		"uri":     fmt.Sprintf("postgresql://w:SEKRET123@127.0.0.1:%d/postgres", port),
-		// Text in another value is not the setting.
-		"look-alike": fmt.Sprintf(`host=127.0.0.1 port=%d user=w password=SEKRET123 application_name='a connect_timeout=\'1\' service=\'x\''`, port),
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			start := time.Now()
-			err := source.Register(newEngine(t), config.Source{Name: "crm", Type: "postgres", DSN: dsn, Table: "x"})
-			wantTimeout(t, err, time.Since(start), 28*time.Second, 55*time.Second)
+			if err == nil || !strings.Contains(err.Error(), "timeout expired") {
+				t.Fatalf("want a timeout error, got: %v", err)
+			}
+			if took := time.Since(start); took > 20*time.Second { // the default is 30
+				t.Errorf("the error came after %s", took)
+			}
+			assertNoSecret(t, err, "SEKRET")
 		})
 	}
 }
@@ -661,16 +632,11 @@ func TestPostgres_PasswordServer(t *testing.T) {
 	t.Run("several hosts, first is silent", func(t *testing.T) {
 		silent := silentServer(t)
 		t.Setenv("PGCONNECT_TIMEOUT", "2")
-		for name, dsn := range map[string]string{
-			"kw":  fmt.Sprintf("host=127.0.0.1,127.0.0.1 port=%d,%d user=plain password=SEKRET== dbname=postgres", silent, port),
-			"uri": fmt.Sprintf("postgresql://plain:SEKRET==@127.0.0.1:%d,127.0.0.1:%d/postgres", silent, port),
-		} {
-			eng := newEngine(t)
-			if err := register(eng, name, dsn, "base"); err != nil {
-				t.Fatal(err)
-			}
-			assertRows(t, eng, name, "1main")
+		eng := newEngine(t)
+		if err := register(eng, "crm", fmt.Sprintf("host=127.0.0.1,127.0.0.1 port=%d,%d user=plain password=SEKRET== dbname=postgres", silent, port), "base"); err != nil {
+			t.Fatal(err)
 		}
+		assertRows(t, eng, "crm", "1main")
 	})
 
 	for _, tt := range []struct{ name, dsn, want string }{

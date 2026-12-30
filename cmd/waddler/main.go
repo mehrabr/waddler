@@ -80,7 +80,7 @@ func cmdServe() *cobra.Command {
 				return fmt.Errorf("no 'schedule' field in pipeline — add e.g. schedule: \"0 6 * * *\"")
 			}
 			c := cron.New()
-			if _, err := c.AddFunc(p.Schedule, oneAtATime(func() {
+			if _, err := c.AddFunc(p.Schedule, oneAtATime(maxHold, func() {
 				if _, err := runner.Run(p); err != nil {
 					slog.Error("pipeline failed", "err", err)
 				}
@@ -95,24 +95,37 @@ func cmdServe() *cobra.Command {
 	}
 }
 
+// maxHold is how long one run keeps later ones from starting. Without a limit, a
+// run that never ends would stop the schedule for good.
+const maxHold = time.Hour
+
 // oneAtATime returns run without overlap: a call made while an earlier one is
 // still going only logs. Two runs at once would share memory and the output file.
-func oneAtATime(run func()) func() {
+// An earlier run that has been going for limit no longer counts.
+func oneAtATime(limit time.Duration, run func()) func() {
 	var mu sync.Mutex
-	var started time.Time // zero when nothing is running
+	var current *time.Time // when the newest run started; nil after it ends
 	return func() {
+		started := time.Now()
 		mu.Lock()
-		if !started.IsZero() {
-			slog.Warn("skipped this scheduled run: the previous run is still going",
-				"running_for", time.Since(started).Round(time.Second))
-			mu.Unlock()
-			return
+		if current != nil {
+			running := started.Sub(*current)
+			if running < limit {
+				mu.Unlock()
+				slog.Warn("skipped this scheduled run: the previous run is still going",
+					"running_for", running.Round(time.Second))
+				return
+			}
+			slog.Warn("starting a run beside the previous one, which is still going and may be stuck",
+				"running_for", running.Round(time.Second))
 		}
-		started = time.Now()
+		current = &started
 		mu.Unlock()
 		defer func() {
 			mu.Lock()
-			started = time.Time{}
+			if current == &started { // a newer run may have taken over
+				current = nil
+			}
 			mu.Unlock()
 		}()
 		run()

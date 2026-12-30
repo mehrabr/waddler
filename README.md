@@ -177,9 +177,15 @@ schedule: "0 6 * * *"   # daily at 6am
 waddler serve pipeline.yml
 ```
 
-Runs never overlap. If a run is still going when the next one is due, the next
-one is skipped, and the log says so with the time the current run has taken:
+If a run is still going when the next one is due, the next one is skipped, and
+the log says so with the time the current run has taken:
 `skipped this scheduled run: the previous run is still going running_for=2m0s`.
+
+A run holds back later ones for one hour at most. After that the next one starts
+beside it, with a warning in the log, so that a stuck run does not stop the
+schedule for good. This means that **runs can overlap when one takes more than an
+hour**. They then share the memory and the output file. Set a schedule that
+leaves enough time for the slowest run.
 
 A Postgres server that stops answering ends the run with an error in most cases,
 so the schedule goes on:
@@ -192,9 +198,9 @@ so the schedule goes on:
   `keepalives_count` in the DSN to change this.
 - With a Postgres service file, neither is added. Set them in that file.
 - **Not covered:** a server or proxy that freezes during a read while its machine
-  still answers. That run waits for as long as the freeze lasts, and every later
-  run is skipped. Watch the log for a `running_for` that keeps growing, and
-  restart `waddler`.
+  still answers. That run waits for as long as the freeze lasts. Later runs are
+  skipped for up to an hour, and then start again. Restart `waddler` to clear the
+  stuck run and its memory.
 
 ## Secrets
 
