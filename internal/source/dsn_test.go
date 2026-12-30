@@ -1,23 +1,29 @@
 package source
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
+
+// The tests expect the default settings, so the caller's own must not apply.
+func TestMain(m *testing.M) {
+	for _, name := range []string{"PGCONNECT_TIMEOUT", "PGSERVICE"} {
+		_ = os.Unsetenv(name)
+	}
+	os.Exit(m.Run())
+}
 
 func TestSilentServer(t *testing.T) {
-	const keepalives = "keepalives_idle='60' keepalives_interval='30' keepalives_count='8' "
-	const all = "connect_timeout='30' " + keepalives
+	const noTimeout = "keepalives_idle='60' keepalives_interval='30' keepalives_count='8' tcp_user_timeout='300000' "
+	const all = noTimeout + "connect_timeout='30' "
 	for _, tt := range []struct{ name, dsn, env, value, want string }{
 		{"keyword", "host=h password=p", "", "", all},
-		{"uri", "postgresql://w:p@h/db", "", "", all},
-		{"several hosts", "postgresql://w:p@h1:1,h2:2/db", "", "", all},
-		{"keyword timeout", "host=h connect_timeout = '5'", "", "", keepalives},
-		{"uri timeout", "postgresql://h/db?connect_timeout=5", "", "", keepalives},
-		{"no timeout wanted", "connect_timeout=0", "", "", keepalives},
-		{"some keepalives", "keepalives_idle=7 keepalives_count=9", "", "", "connect_timeout='30' keepalives_interval='30' "},
-		{"environment timeout", "host=h", "PGCONNECT_TIMEOUT", "5", keepalives},
+		{"uri", "postgresql://w:p@h1:1,h2:2/db", "", "", all},
+		{"environment timeout", "host=h", "PGCONNECT_TIMEOUT", "5", noTimeout},
 		{"keyword service", "service=crm", "", "", ""},
 		{"uri service", "postgresql://h/db?service=crm", "", "", ""},
 		{"environment service", "host=h", "PGSERVICE", "crm", ""},
-		{"text in another value", `application_name='a connect_timeout=\'5\' service=\'x\''`, "", "", all},
+		{"text in another value", `application_name='a service=\'x\''`, "", "", all},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.env != "" {

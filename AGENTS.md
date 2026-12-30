@@ -62,5 +62,5 @@ CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 | Transform | A semicolon or comment at the end, and that two statements fail | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
 | `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names | Yes |
-| `serve` | Rejects a missing or invalid schedule. Runs do not overlap, the schedule goes on after a slow run, and a stuck run holds it for an hour at most. A silent Postgres server fails. No test drops the network during a read | Yes. A test uses `@every 1s` |
+| `serve` | Rejects a missing or invalid schedule. Runs do not overlap, the schedule goes on after a slow run, and a stuck run holds it for an hour. A silent Postgres server fails. No test drops the network during a read | Yes. A test uses `@every 1s` |
 | MotherDuck source and output | Output config, and replace and append against a local database. No test connects | No, needs a real token |

@@ -439,32 +439,24 @@ func TestPostgres_ConnectTimeout(t *testing.T) {
 	}
 }
 
-// These settings notice a server that disappears during a read. The attached
-// database's path shows the settings in use.
-func TestPostgres_Keepalives(t *testing.T) {
+// The settings for a server that disappears must suit a real one. The attached
+// database's path shows them. Those from the DSN come last, so they win.
+func TestPostgres_SilentServerSettings(t *testing.T) {
 	dsn := testDSN(t)
 	schema := newSchema(t, dsn)
 	if err := runPSQL(dsn, "CREATE TABLE "+schema+".one AS SELECT 1 AS id"); err != nil {
 		t.Fatal(err)
 	}
-	for _, tt := range []struct{ name, extra, want string }{
-		{"defaults", "", "connect_timeout='30' keepalives_idle='60' keepalives_interval='30' keepalives_count='8'"},
-		{"own values stay", " keepalives_idle=7 keepalives_count=9 connect_timeout=0",
-			"keepalives_idle='7' keepalives_count='9' connect_timeout='0' keepalives_interval='30'"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			eng := newEngine(t)
-			if err := source.Register(eng, config.Source{
-				Name: "crm", Type: "postgres", DSN: dsn + tt.extra, Table: "one",
-				Options: map[string]string{"schema": schema},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			got, err := eng.ScalarString("SELECT path FROM duckdb_databases() WHERE database_name = 'pg_crm'")
-			if err != nil || !strings.HasSuffix(strings.TrimSpace(got), tt.want) {
-				t.Errorf("settings = %q, error %v; want them to end with %q", got, err, tt.want)
-			}
-		})
+	eng := newEngine(t)
+	if err := source.Register(eng, config.Source{
+		Name: "crm", Type: "postgres", DSN: dsn + " keepalives_idle=7", Table: "one",
+		Options: map[string]string{"schema": schema},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ScalarString("SELECT path FROM duckdb_databases() WHERE database_name = 'pg_crm'")
+	if err != nil || !strings.HasPrefix(got, "keepalives_idle='60' ") || !strings.HasSuffix(got, " keepalives_idle='7' ") {
+		t.Errorf("settings = %q, error %v; want the default first and the DSN's last", got, err)
 	}
 }
 

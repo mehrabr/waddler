@@ -46,7 +46,7 @@ func TestOneAtATime(t *testing.T) {
 
 		tick(0, 1, "")
 		tick(limit-time.Second, 1, skipped)
-		tick(time.Second, 2, beside) // run 1 has reached the limit
+		tick(999*time.Millisecond, 2, beside) // a tick at the limit may come a little early
 		tick(time.Minute, 2, skipped)
 		end(1)
 		tick(time.Minute, 2, skipped) // run 2 still counts after run 1 ends

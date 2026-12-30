@@ -109,15 +109,16 @@ func oneAtATime(limit time.Duration, run func()) func() {
 		started := time.Now()
 		mu.Lock()
 		if current != nil {
-			running := started.Sub(*current)
+			// Ticks come a little early or late, so compare whole seconds.
+			running := started.Sub(*current).Round(time.Second)
 			if running < limit {
 				mu.Unlock()
 				slog.Warn("skipped this scheduled run: the previous run is still going",
-					"running_for", running.Round(time.Second))
+					"running_for", running)
 				return
 			}
 			slog.Warn("starting a run beside the previous one, which is still going and may be stuck",
-				"running_for", running.Round(time.Second))
+				"running_for", running)
 		}
 		current = &started
 		mu.Unlock()
