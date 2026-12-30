@@ -22,7 +22,8 @@ func TestPlainTypesMatchDuckDB(t *testing.T) {
 	defer eng.Close()
 
 	types := []string{"BIGINT", "DOUBLE", "DATE", "TIMESTAMP", "BOOLEAN", "VARCHAR", "VARCHAR"}
-	const start = "1;1.5;2024-01-01;2024-01-01 10:00:00;true;x;\n" // the last column starts empty
+	const start = "1;1.5;2024-01-01;2024-01-01 10:00:00;true;x;\n"       // the last column starts empty
+	const plainRow = "-20;-0.25;1999-12-31;1999-12-31 23:59:59;false;y;" // plain in every column at once
 	accepted := make([]int, len(types))
 	var found csvFormat
 	for _, late := range []string{
@@ -31,9 +32,14 @@ func TestPlainTypesMatchDuckDB(t *testing.T) {
 		"2024-02-29", "0001-01-01", "9999-12-31", "2024-02-30", "2024-1-2", "31/01/2024", "20240102", "infinity",
 		"2024-02-29 23:59:59", "0001-01-01 00:00:00", "9999-12-31 23:59:59", "2024-01-02T03:04:05", "2024-01-02 03:04",
 		"2024-01-02 03:04:05.5", "2024-01-02 03:04:05+02", "2024-01-02 24:00:00", "true", "false", "True", "t", "03:04:05", "x", "NULL",
+		plainRow,
 	} {
+		row := late
+		if late != plainRow {
+			row = strings.Repeat(late+";", len(types)-1) + late
+		}
 		path := filepath.Join(t.TempDir(), "in.csv")
-		content := "a;b;c;d;e;f;g\n" + strings.Repeat(start, 5000) + strings.Repeat(late+";", len(types)-1) + late + "\n"
+		content := "a;b;c;d;e;f;g\n" + strings.Repeat(start, 5000) + row + "\n"
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +68,9 @@ func TestPlainTypesMatchDuckDB(t *testing.T) {
 					t.Errorf("%q is plain for %s, but DuckDB finds %s in the whole file", late, want, got)
 				}
 			}
+		}
+		if late == plainRow && slices.Contains(plain, false) {
+			t.Errorf("%q: plain columns %v, want all", late, plain)
 		}
 		if !slices.Contains(plain, false) && (whole.header != found.header || whole.dates != found.dates) {
 			t.Errorf("%q is plain, but the whole file has header %s and formats %q, not %s and %q", late, whole.header, whole.dates, found.header, found.dates)
