@@ -24,6 +24,9 @@ func trimSemicolon(query string) string {
 			i += n
 			continue
 		}
+		if strings.HasPrefix(rest, "/*") {
+			return query // the comment does not close, so DuckDB rejects the query
+		}
 		if rest[0] == ';' {
 			if end < 0 {
 				end = i

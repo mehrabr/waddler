@@ -117,7 +117,7 @@ func runAssertions(eng *engine.Engine, p *config.Pipeline) error {
 	var errs []string
 	for _, a := range p.Validate {
 		q := strings.ReplaceAll(a.SQL, "{transform}", resultSQL)
-		n, err := eng.ScalarInt64(q)
+		n, err := eng.Check(q)
 		if err != nil {
 			return fmt.Errorf("assertion %q: %w", a.Name, err)
 		}
