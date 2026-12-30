@@ -366,32 +366,50 @@ func viewHasTypes(t *testing.T, eng *engine.Engine) bool {
 	return strings.Contains(view, "columns")
 }
 
-// DuckDB takes a file with written-out types for 42 rows, which changes its joins.
-func TestJSON_JoinsKeepTheView(t *testing.T) {
+// DuckDB takes a file with written-out types for 42 rows. That changes its joins, and
+// makes it sort a whole file for ORDER BY with a LIMIT over 5000.
+func TestJSON_SQLThatKeepsTheView(t *testing.T) {
 	fixAllJSON(t)
 	path := filepath.Join(t.TempDir(), "in.json")
 	if err := os.WriteFile(path, []byte("{\"a\":1}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for sql, want := range map[string]bool{
-		"SELECT a, sum(a), ' join ' FROM src GROUP BY ALL ORDER BY a -- , src\n;": true,
-		"WITH x AS (FROM src) SELECT 1 FROM (FROM x) UNION ALL FROM src":          true,
-		"SELECT a, row_number() OVER (ORDER BY a) FROM src LIMIT 5":               true,
-		"SELECT * FROM src JOIN d USING (a)":                                      false,
-		"SELECT * FROM src, d":                                                    false,
-		"SELECT * FROM (SELECT 1 FROM src, d)":                                    false,
-		"WITH x AS (SELECT 1 FROM src, d) FROM x":                                 false,
-		"FROM src UNION ALL (SELECT src.* FROM src, d)":                           false,
-		"FROM src WHERE a IN (FROM d)":                                            false,
-		"FROM src WHERE EXISTS (FROM d)":                                          false,
-		"SELECT a, (SELECT max(a) FROM d) FROM src":                               false,
-		"FROM src EXCEPT FROM d":                                                  false,
-		"FROM src INTERSECT FROM d":                                               false,
-		"WITH RECURSIVE x AS (FROM src UNION ALL FROM x WHERE a < 0) FROM x":      false,
-		"FROM src USING SAMPLE 1":                                                 false,
-		"FROM read_json('other.json')":                                            false,
-		"PIVOT src ON a USING count(*)":                                           false,
-		"not sql":                                                                 false,
+		"SELECT a, sum(a), ' join ' FROM src GROUP BY ALL ORDER BY a -- , src\n;":  true,
+		"WITH x AS (FROM src) SELECT 1 FROM (FROM x) UNION ALL FROM src":           true,
+		"SELECT a, row_number() OVER (ORDER BY a) FROM src LIMIT 5":                true,
+		"SELECT * FROM src JOIN d USING (a)":                                       false,
+		"SELECT * FROM src, d":                                                     false,
+		"SELECT * FROM (SELECT 1 FROM src, d)":                                     false,
+		"WITH x AS (SELECT 1 FROM src, d) FROM x":                                  false,
+		"FROM src UNION ALL (SELECT src.* FROM src, d)":                            false,
+		"FROM src WHERE a IN (FROM d)":                                             false,
+		"FROM src WHERE EXISTS (FROM d)":                                           false,
+		"SELECT a, (SELECT max(a) FROM d) FROM src":                                false,
+		"FROM src EXCEPT FROM d":                                                   false,
+		"FROM src INTERSECT FROM d":                                                false,
+		"WITH RECURSIVE x AS (FROM src UNION ALL FROM x WHERE a < 0) FROM x":       false,
+		"FROM src USING SAMPLE 1":                                                  false,
+		"FROM read_json('other.json')":                                             false,
+		"PIVOT src ON a USING count(*)":                                            false,
+		"not sql":                                                                  false,
+		"FROM src ORDER BY a LIMIT 5000":                                           true,
+		"FROM src ORDER BY a LIMIT 5001":                                           false,
+		"FROM src ORDER BY a LIMIT 4000 OFFSET 1000":                               true,
+		"FROM src ORDER BY a LIMIT 4000 OFFSET 1001":                               false,
+		"FROM src ORDER BY a FETCH FIRST 5001 ROWS ONLY":                           false,
+		"FROM src ORDER BY a OFFSET 1":                                             false,
+		"FROM src ORDER BY a LIMIT 1%":                                             false,
+		"FROM src ORDER BY a LIMIT 5000 + 1":                                       false,
+		"FROM src ORDER BY a LIMIT '9000'":                                         false,
+		"FROM src ORDER BY a LIMIT 9000000000":                                     false,
+		"FROM src ORDER BY ALL LIMIT 5001":                                         false,
+		"FROM (FROM src ORDER BY a) LIMIT 5001":                                    false,
+		"SELECT 1 FROM (FROM src ORDER BY a LIMIT 5001)":                           false,
+		"WITH x AS (FROM src ORDER BY a LIMIT 5001) FROM x LIMIT 5":                false,
+		"(FROM src ORDER BY a LIMIT 5) UNION ALL (FROM src ORDER BY a LIMIT 5001)": false,
+		"FROM src LIMIT 5001":                                                      true,
+		"SELECT a, 'x LIMIT 9999' FROM src ORDER BY a":                             true,
 	} {
 		for _, statements := range [][]string{{sql}, {"FROM src", sql}} { // as the transform, and as a check
 			eng := newEngine(t)

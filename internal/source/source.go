@@ -72,7 +72,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
-	if s.Type == "json" && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && noJoins(eng, s.SQL) && endsLine(s.Path) {
+	if s.Type == "json" && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
 		if err := fixJSONTypes(eng, s.Name, path); err != nil {
 			return fmt.Errorf("source %q: %w", s.Name, err)
 		}
@@ -307,16 +307,38 @@ var (
 	queryNode = regexp.MustCompile(`"type":"(\w+_NODE)"`)
 	fromTable = regexp.MustCompile(`"from_table":(?:\{"type":"(\w+)")?`)
 	otherSQL  = regexp.MustCompile(`"class":"SUBQUERY"|"setop_type":"(EXCEPT|INTERSECT)"|"sample":\{`)
+	limit     = regexp.MustCompile(`"type":"LIMIT_\w+",("limit":` + constant + `,"offset":(?:null|` + constant + `))?`)
 )
 
-// noJoins reports whether the statements surely have no join, going by DuckDB's own
-// parser. With the types written out DuckDB takes every JSON file for 42 rows, and
-// that number decides which side of a join it loads, and so the order of the rows.
+// constant matches a plain whole number in a parsed statement.
+const constant = `\{"class":"CONSTANT","type":"VALUE_CONSTANT",[^{}]*"value":\{"type":\{"id":"INTEGER","type_info":null\},"is_null":false,"value":(\d+)\}\}`
+
+// largeTopN reports whether a parsed statement may sort rows and keep more than the
+// first 5000. DuckDB always holds up to 5000 rows without sorting the rest, but for
+// more it goes by the number of rows it expects.
+func largeTopN(parsed string) bool {
+	if !strings.Contains(parsed, `"orders":[{`) {
+		return false
+	}
+	for _, l := range limit.FindAllStringSubmatch(parsed, -1) {
+		rows, err := strconv.Atoi(l[2])
+		skipped, _ := strconv.Atoi(l[3]) // empty without an OFFSET
+		if err != nil || strings.HasPrefix(l[0], `"type":"LIMIT_PERCENT`) || rows+skipped > 5000 {
+			return true
+		}
+	}
+	return false
+}
+
+// anyRowCount reports whether DuckDB surely runs the statements in the same way for
+// any number of rows, going by its own parser. With the types written out it takes
+// every JSON file for 42 rows. That number decides which side of a join it loads, and
+// so the order of the rows, and whether a large top-N sorts the whole file in memory.
 // DuckDB also makes joins from subqueries in expressions, EXCEPT and INTERSECT.
-func noJoins(eng *engine.Engine, statements []string) bool {
+func anyRowCount(eng *engine.Engine, statements []string) bool {
 	for _, sql := range statements {
 		parsed, err := eng.ScalarString("SELECT json_serialize_sql(" + sqlutil.QuoteLiteral(sql) + "::VARCHAR)::VARCHAR")
-		if err != nil || !strings.HasPrefix(parsed, `{"error":false`) || otherSQL.MatchString(parsed) {
+		if err != nil || !strings.HasPrefix(parsed, `{"error":false`) || otherSQL.MatchString(parsed) || largeTopN(parsed) {
 			return false
 		}
 		for _, node := range queryNode.FindAllStringSubmatch(parsed, -1) {

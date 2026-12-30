@@ -207,3 +207,5 @@ Some of these pipelines ran before but lost rows without saying so.
 - So is every JSON file if the transform or a check has a join, `EXCEPT`,
   `INTERSECT`, a sample, or a subquery inside an expression, such as
   `WHERE id IN (SELECT ...)`. `UNION`, `WITH` and `FROM (SELECT ...)` are fine.
+  The same goes for `ORDER BY` with a `LIMIT` and `OFFSET` that add up to more than
+  5000 or are not plain numbers. For these DuckDB needs to know the number of rows.
