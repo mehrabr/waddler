@@ -201,8 +201,9 @@ Some of these pipelines ran before but lost rows without saying so.
   inside another object or list, or not written as `2024-01-31` or
   `2024-01-31 10:30:00`; keys that differ only in case, or are empty; and files
   that start with rows much shorter or longer than the rest.
-- **What can change, for files over 32 MB only:** the order of rows after a join or
-  `GROUP BY` without `ORDER BY`, results that depend on that order such as
-  `list()` or `first()`, and the last digits of a sum or average of decimals.
-  DuckDB's estimate of the number of rows is now closer, so it can plan the work
-  differently.
+- **What can change, for files over 32 MB only:** any result that depends on an order
+  the transform does not set, such as rows after a join, `GROUP BY` or `DISTINCT ON`,
+  `list()` or `first()`, and ties in `ORDER BY ... LIMIT`; and the last digits of a
+  sum or average of decimals. These can also differ from run to run. Rows of a plain
+  `SELECT` or filter keep the order of the file. DuckDB's estimate of the number of
+  rows is now closer, so it can plan the work differently.
