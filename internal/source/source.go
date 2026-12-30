@@ -354,10 +354,17 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	table := fmt.Sprintf("%s.%s.%s", alias, sqlutil.QuoteIdent(schema), sqlutil.QuoteIdent(s.Table))
 	// Read enums as text: they sort by label, and an append still works after the enum gains a value.
-	casts, err := eng.ScalarString(`SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
+	// The page count comes in the same statement: that costs one round trip instead of about eight.
+	// If two schemas have a table of this name, the smaller count is the safe one.
+	info, err := eng.ScalarString(`SELECT (SELECT coalesce(min(relpages), 0) FROM ` + alias + `.pg_catalog.pg_class
+		WHERE relname = ` + sqlutil.QuoteLiteral(s.Table) + `) || ' ' || coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
 		replace(column_name, '"', '""'), regexp_extract(column_type, '(\[\])*$')), ', '), '')
 		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`)
 	if err != nil {
+		return fmt.Errorf("source %q: %w", s.Name, err)
+	}
+	pages, casts, _ := strings.Cut(info, " ")
+	if err := splitScans(eng, pages); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	if casts != "" {
@@ -367,6 +374,23 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// splitScans sets how many pages of a table each Postgres query reads. DuckDB
+// sends one query per 1,000 pages, even to look up one row by primary key, so a
+// 5 GB table takes 700 round trips. This makes it about 16 queries, enough for
+// the 4 connections DuckDB opens. Tables under 16,000 pages are read as before.
+//
+// The setting is shared by all sources, so the table that needs the smallest
+// value decides. Tables under 2,000 pages use one connection at any value.
+func splitScans(eng *engine.Engine, pages string) error {
+	n, err := strconv.Atoi(pages)
+	if err != nil || n < 2000 {
+		return err
+	}
+	// 1000 means that no source has set it yet, so a table that needs 1000 sets 1001.
+	return eng.Exec(fmt.Sprintf(`SET GLOBAL pg_pages_per_task = if(current_setting('pg_pages_per_task') = 1000,
+		%[1]d, least(current_setting('pg_pages_per_task'), %[1]d))`, max(n/16, 1001)))
 }
 
 const quoteHint = "quote a password that has spaces, or percent-encode it in a postgresql:// dsn"

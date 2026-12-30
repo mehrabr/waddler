@@ -189,3 +189,13 @@ Some of these pipelines ran before but lost rows without saying so.
 - **The roadmap is gone**, because it was a plan to extend the hub.
 - MotherDuck appends no longer retry when several clients create the same table
   at once. That was added for the hub.
+
+---
+
+# Faster lookups in large Postgres tables
+
+- **Reading a few rows from a very large Postgres table sends about 16 queries**,
+  not one for every 1,000 pages (8 MB). On a 5 GB table that was 700 queries, each
+  a round trip. Tables under 16,000 pages (about 130 MB) are read as before.
+- Without an `ORDER BY`, rows from a large table may come in a different order
+  than before. That order was never guaranteed.
