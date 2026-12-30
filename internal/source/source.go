@@ -45,6 +45,9 @@ func Register(eng *engine.Engine, s config.Source) error {
 // error: 1.5 becomes 2 among whole numbers, and a date loses its time.
 const wholeFile = ", sample_size = -1"
 
+// startOfFile is DuckDB's default. It is always given, because csvTypes relies on it.
+const startOfFile = ", sample_size = 20480"
+
 func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	info, err := os.Stat(s.Path)
 	if os.IsNotExist(err) {
@@ -154,7 +157,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		args += ", escape = ''"
 	}
 
-	found, err := sniffCSV(eng, args)
+	found, err := sniffCSV(eng, args+startOfFile)
 	if err != nil {
 		return "", csvError(err)
 	}
@@ -178,7 +181,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		}
 		// Without new_line, DuckDB can lose the first row of a CRLF file with one column.
 		args += detected
-		if found, err = sniffCSV(eng, args); err != nil {
+		if found, err = sniffCSV(eng, args+startOfFile); err != nil {
 			return "", csvError(err)
 		}
 	} else {
@@ -249,7 +252,7 @@ func escapeIsUnused(file string) bool {
 	return err == nil && !packed && !bytes.ContainsAny(text, "\"\\")
 }
 
-// sampleRows is fewer rows than the sniffer reads by default, 20480.
+// sampleRows is fewer rows than the sniffer reads with startOfFile.
 const sampleRows = 20_000
 
 // csvTypes sets the column types in found, chosen from the whole file. The

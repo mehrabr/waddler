@@ -338,6 +338,9 @@ func TestCSV_FormatIsDetectedOnce(t *testing.T) {
 	if n, err := eng.ScalarInt64(reads + "contains(message, 'regexp_matches(\"')"); err != nil || n != 1 {
 		t.Errorf("%d statements look for time zones, error %v, want 1 for both columns", n, err)
 	}
+	if n, err := eng.ScalarInt64(reads + "contains(message, 'FROM sniff_csv(') AND NOT contains(message, 'sample_size = ')"); err != nil || n != 0 {
+		t.Errorf("%d statements leave the sample size to DuckDB, error %v, want 0", n, err)
+	}
 	// The view is read again by every query on it.
 	view, err := eng.ScalarString("SELECT sql FROM duckdb_views() WHERE view_name = 'src'")
 	if err != nil || !strings.Contains(view, "auto_detect") {
@@ -449,6 +452,18 @@ func TestWatch(t *testing.T) {
 				t.Errorf("error = %v, want one: %v", err, c.changed)
 			}
 		})
+	}
+}
+
+// A file this long is detected only once, so that has to cover all of its rows.
+func TestCSV_LateValueWithinTheSample(t *testing.T) {
+	const early = 15_000
+	got, err := readFile(t, "csv", "in.csv", "a,b\n"+strings.Repeat("1,x\n", early)+"1.5,x\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values := strings.Split(got, " / "); len(values) != early+1 || values[early] != "1.5,x" {
+		t.Errorf("%d rows, the last is %q, want %d and %q", len(values), values[len(values)-1], early+1, "1.5,x")
 	}
 }
 
