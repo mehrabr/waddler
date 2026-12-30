@@ -31,8 +31,7 @@ type Source struct {
 	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
 
-	// StopsEarly is Pipeline.StopsEarly, for the postgres source.
-	StopsEarly bool `yaml:"-"`
+	ReadsAll bool `yaml:"-"` // Pipeline.ReadsAll, for the postgres source
 }
 
 type Output struct {
@@ -59,18 +58,31 @@ func (p *Pipeline) HasSchedule() bool {
 	return strings.TrimSpace(p.Schedule) != ""
 }
 
-// The words in SQL that can end a read before the last row. No other form tested
-// did, such as IN, a semi join, OFFSET or SAMPLE.
-var stopsEarly = regexp.MustCompile(`(?i)(^|[^a-z_])(limit|fetch|exists)\b`)
+// Words, wherever they appear, that can add a second read or stop the first one early.
+var complexSQL = regexp.MustCompile(`(?i)(^|[^a-z_])(limit|fetch|offset|sample|exists|join|union|intersect|except|with|qualify|` +
+	`table|values|pivot|unpivot|describe|summarize|show)\b`)
+var selectWord = regexp.MustCompile(`(?i)(^|[^a-z_])select\b`)
+var fromWord = regexp.MustCompile(`(?i)(^|[^a-z_])from\b`)
 
-// StopsEarly reports whether the pipeline's SQL may stop before it has read a
-// whole source. It also says yes when a comment or a column has one of the words.
-func (p *Pipeline) StopsEarly() bool {
-	sql := p.Transform
-	for _, a := range p.Validate { // a check can read a source too
-		sql += "\n" + a.SQL
+// ReadsAll reports whether the pipeline surely reads its one source once and to
+// the end: SELECT ... FROM source, then at most WHERE, GROUP BY or ORDER BY. Any
+// doubt means no. For example, a join can stop early when its other side turns out
+// to be empty. The test is on the text, so a word in a string or a comment can only
+// change a yes to a no.
+func (p *Pipeline) ReadsAll() bool {
+	if len(p.Sources) != 1 {
+		return false
 	}
-	return stopsEarly.MatchString(sql)
+	name := regexp.QuoteMeta(p.Sources[0].Name)
+	for _, a := range p.Validate { // a check can read the source too, also as pg_<name>
+		if regexp.MustCompile(`(?i)(^|[^a-z0-9])` + name + `([^a-z0-9]|$)`).MatchString(a.SQL) {
+			return false
+		}
+	}
+	return !complexSQL.MatchString(p.Transform) &&
+		len(selectWord.FindAllString(p.Transform, 2)) < 2 &&
+		len(fromWord.FindAllString(p.Transform, 2)) == 1 &&
+		regexp.MustCompile(`(?i)(^|[^a-z_])from\s+("`+name+`"|`+name+`)\s*(;?\s*$|\s(where|group|order)\b)`).MatchString(p.Transform)
 }
 
 func Load(path string) (*Pipeline, error) {

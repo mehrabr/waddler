@@ -385,17 +385,15 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 	dsn := testDSN(t)
 	schema := newSchema(t, dsn)
 	namesake := newSchema(t, dsn) // its tiny table "large" must not count
-	const create = `CREATE TABLE %[1]s.%[2]s (id int PRIMARY KEY, label text) WITH (autovacuum_enabled = false);
-		INSERT INTO %[1]s.%[2]s SELECT i, '%[2]s' || i FROM generate_series(1, 1000) i;
-		UPDATE pg_class SET relpages = %[3]d WHERE oid = '%[1]s.%[2]s'::regclass;`
 	for _, table := range []struct {
 		schema, name string
 		pages        int
-	}{
-		{schema, "large", 1_300_000}, {schema, "medium", 50_000}, {schema, "small", 8_000}, {schema, "tiny", 1_900},
-		{namesake, "large", 5},
-	} {
-		if err := runPSQL(dsn, fmt.Sprintf(create, table.schema, table.name, table.pages)); err != nil {
+	}{{schema, "large", 1_300_000}, {schema, "small", 8_000}, {namesake, "large", 5}} {
+		if err := runPSQL(dsn, fmt.Sprintf(`
+			CREATE TABLE %[1]s.%[2]s (id int PRIMARY KEY, label text) WITH (autovacuum_enabled = false);
+			INSERT INTO %[1]s.%[2]s SELECT i, '%[2]s' || i FROM generate_series(1, 1000) i;
+			UPDATE pg_class SET relpages = %[3]d WHERE oid = '%[1]s.%[2]s'::regclass;`,
+			table.schema, table.name, table.pages)); err != nil {
 			if strings.Contains(err.Error(), "permission denied for table pg_class") {
 				t.Skipf("the role in %s must be a superuser to run this test", postgresDSNVar)
 			}
@@ -403,44 +401,33 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 		}
 	}
 	for _, tt := range []struct {
-		tables  []string // registered in this order; the first is read
-		options string   // PGOPTIONS, or "LIMIT" for a pipeline that stops early
-		want    int64
+		table, options string // options is PGOPTIONS
+		readsAll       bool
+		want           int64
 	}{
-		{[]string{"large"}, "", 16}, // 1300 without splitScans
-		{[]string{"large", "tiny"}, "", 16},
-		{[]string{"tiny", "large"}, "", 1},
-		{[]string{"small"}, "", 8}, // the same without splitScans
-		{[]string{"small", "large"}, "", 8},
-		{[]string{"medium", "large"}, "", 16},
-		{[]string{"large", "medium"}, "", 416},
-		// A longer query could hit these timeouts. 1001 pages for each query makes 1299.
-		{[]string{"large"}, "-c statement_timeout=60s", 1299},
-		{[]string{"large"}, "-c idle_in_transaction_session_timeout=60s", 1299},
-		{[]string{"large"}, "-c idle_in_transaction_session_timeout=1d", 16},
-		{[]string{"large"}, "LIMIT", 1300},
+		{"large", "", true, 16},
+		{"large", "", false, 1300},
+		{"small", "", true, 8},
+		// A longer query could hit these timeouts.
+		{"large", "-c statement_timeout=60s", true, 1300},
+		{"large", "-c idle_in_transaction_session_timeout=60s", true, 1300},
+		{"large", "-c idle_in_transaction_session_timeout=1d", true, 16},
 	} {
-		t.Run(strings.TrimSpace(strings.Join(tt.tables, "+")+" "+tt.options), func(t *testing.T) {
-			stopsEarly := tt.options == "LIMIT"
-			if !stopsEarly {
-				t.Setenv("PGOPTIONS", tt.options)
-			}
+		t.Run(fmt.Sprint(tt.table, tt.options, tt.readsAll), func(t *testing.T) {
+			t.Setenv("PGOPTIONS", tt.options)
 			eng := newEngine(t)
-			for _, table := range tt.tables {
-				if err := source.Register(eng, config.Source{
-					Name: table, Type: "postgres", DSN: dsn, Table: table,
-					Options: map[string]string{"schema": schema}, StopsEarly: stopsEarly,
-				}); err != nil {
-					t.Fatal(err)
-				}
+			if err := source.Register(eng, config.Source{
+				Name: "s", Type: "postgres", DSN: dsn, Table: tt.table,
+				Options: map[string]string{"schema": schema}, ReadsAll: tt.readsAll,
+			}); err != nil {
+				t.Fatal(err)
 			}
 			if err := eng.Exec("CALL enable_logging('PostgresQueryLog')"); err != nil {
 				t.Fatal(err)
 			}
-			first := tt.tables[0]
-			got, err := eng.ScalarString("SELECT string_agg(label, ',') FROM " + first + " WHERE id = 7")
-			if err != nil || got != first+"7" {
-				t.Fatalf("got %q, error %v; want %q", got, err, first+"7")
+			got, err := eng.ScalarString("SELECT string_agg(label, ',') FROM s WHERE id = 7")
+			if err != nil || got != tt.table+"7" {
+				t.Fatalf("got %q, error %v; want %q", got, err, tt.table+"7")
 			}
 			n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%COPY (SELECT%'")
 			if err != nil {
@@ -452,11 +439,11 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 		})
 	}
 
-	// The runner looks for LIMIT and similar words in the transform and the checks.
+	// The runner decides from the transform and the checks.
 	for _, tt := range []struct{ where, check, want string }{
 		{"id = 7", "SELECT 1", "81250"},
 		{"lower(label) = 'large7' LIMIT 1", "SELECT 1", "1000"},
-		{"id = 7", "SELECT count(*) WHERE EXISTS (FROM large)", "1000"},
+		{"id = 7", "SELECT count(*) FROM large", "1000"},
 	} {
 		out := filepath.Join(t.TempDir(), "out.csv")
 		if _, err := runner.Run(&config.Pipeline{
@@ -670,6 +657,24 @@ func TestPostgres_PasswordServer(t *testing.T) {
 			}
 			defer assertRows(t, eng, s.name, s.want) // read after all are registered
 		}
+	})
+
+	t.Run("role cannot read pg_settings", func(t *testing.T) {
+		if err := runPSQL(admin, "REVOKE SELECT ON pg_settings FROM PUBLIC"); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := runPSQL(admin, "GRANT SELECT ON pg_settings TO PUBLIC"); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		eng := newEngine(t)
+		if err := source.Register(eng, config.Source{
+			Name: "crm", Type: "postgres", DSN: keyword("user=plain password=SEKRET== dbname=postgres"), Table: "base", ReadsAll: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertRows(t, eng, "crm", "1main")
 	})
 
 	for _, tt := range []struct{ name, dsn, want string }{

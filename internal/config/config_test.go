@@ -261,22 +261,53 @@ output:
 	}
 }
 
-func TestPipeline_StopsEarly(t *testing.T) {
+func TestPipeline_ReadsAll(t *testing.T) {
 	for sql, want := range map[string]bool{
-		"SELECT * FROM s LIMIT 10":                      true,
-		"select * from s\nlimit\n10":                    true,
-		"SELECT * FROM s WHERE id<5LIMIT 10":            true,
-		"SELECT * FROM s FETCH FIRST 10 ROWS ONLY":      true,
-		"SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM s)":    true,
-		"SELECT credit_limit, limits FROM s":            false,
-		"SELECT * FROM s WHERE id IN (1, 2) ORDER BY 1": false,
+		"SELECT * FROM s": true,
+		"select id\nfrom S\nwhere id = 7\norder by id;\n":      true,
+		`FROM "s" WHERE id IN (1, 2)`:                          true,
+		"SELECT credit_limit, sum(x) FROM s GROUP BY ALL":      true,
+		"SELECT valid_from FROM s":                             true,
+		"SELECT * FROM s LIMIT 10":                             false,
+		"SELECT * FROM s WHERE id<5LIMIT 10":                   false,
+		"SELECT * FROM s ORDER BY id FETCH FIRST ROW ONLY":     false,
+		"SELECT * FROM s, d":                                   false,
+		"SELECT * FROM s/**/, d":                               false,
+		"SELECT * FROM s -- WHERE\n, d":                        false,
+		"SELECT * FROM s x, d WHERE true":                      false,
+		"SELECT * FROM d, s":                                   false,
+		"SELECT * FROM s JOIN d USING (id)":                    false,
+		"SELECT ' from s where ' FROM pg_s.public.big, d":      false,
+		"SELECT 'valid_from s where ' FROM pg_s.public.big, d": false,
+		"SELECT * FROM s2":                                     false,
+		"SELECT * FROM s.d":                                    false,
+		"SELECT * FROM s WHERE id IN (SELECT 5)":               false,
+		"SELECT * FROM s WHERE id IN (FROM d)":                 false,
+		"SELECT * FROM s WHERE id IN (TABLE d)":                false,
+		"WITH d AS (FROM s) SELECT * FROM d":                   false,
+		"SELECT * FROM s QUALIFY row_number() OVER () < 3":     false,
+		"SELECT * FROM s UNION ALL SELECT * FROM s":            false,
+		"SELECT * FROM s WHERE note = 'no limit'":              false,
+		"SELECT * FROM s WHERE extract(year FROM ts) = 2024":   false,
+		"SELECT 1": false,
 	} {
-		if got := (&config.Pipeline{Transform: sql}).StopsEarly(); got != want {
-			t.Errorf("transform %s: got %v, want %v", sql, got, want)
+		p := config.Pipeline{Sources: []config.Source{{Name: "s"}}, Transform: sql}
+		if got := p.ReadsAll(); got != want {
+			t.Errorf("%s: got %v, want %v", sql, got, want)
 		}
-		p := config.Pipeline{Transform: "SELECT * FROM s", Validate: []config.Assertion{{SQL: sql}}}
-		if got := p.StopsEarly(); got != want {
-			t.Errorf("check %s: got %v, want %v", sql, got, want)
+		p.Sources = append(p.Sources, config.Source{Name: "d"})
+		if p.ReadsAll() {
+			t.Errorf("%s: got true with two sources", sql)
+		}
+	}
+	for check, want := range map[string]bool{
+		"SELECT count(*) FROM ({transform}) LIMIT 1": true,
+		"SELECT count(*) FROM s":                     false,
+		"SELECT count(*) FROM pg_s.public.big":       false,
+	} {
+		p := config.Pipeline{Sources: []config.Source{{Name: "s"}}, Transform: "FROM s", Validate: []config.Assertion{{SQL: check}}}
+		if got := p.ReadsAll(); got != want {
+			t.Errorf("check %s: got %v, want %v", check, got, want)
 		}
 	}
 }

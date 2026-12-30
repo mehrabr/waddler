@@ -18,8 +18,8 @@ CGO_ENABLED=1 go test -count=1 ./...
 The tests need network access, because DuckDB downloads its postgres
 extension. A plain `go test` skips tests whose tools are missing. To run them
 all, as the pull request check does, install the Postgres client and server
-programs (`psql`, `initdb`, `pg_ctl`) and start a Postgres you can create schemas
-in:
+programs (`psql`, `initdb`, `pg_ctl`) and start a Postgres that you
+connect to as a superuser:
 
 ```bash
 export WADDLER_TEST_POSTGRES_DSN="host=localhost port=5432 user=postgres dbname=postgres"
