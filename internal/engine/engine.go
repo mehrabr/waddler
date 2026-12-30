@@ -128,11 +128,12 @@ func (e *Engine) ExportParquet(selectSQL, outputPath, compression string) error 
 	))
 }
 
-// ExportCSV writes selectSQL to a CSV file with a header row.
-func (e *Engine) ExportCSV(selectSQL, outputPath string) error {
+// ExportCSV writes selectSQL to a CSV file with a header row. compression is
+// none, gzip or zstd.
+func (e *Engine) ExportCSV(selectSQL, outputPath, compression string) error {
 	return e.Exec(fmt.Sprintf(
-		"COPY (%s) TO %s (FORMAT CSV, HEADER true)",
-		selectSQL, sqlutil.QuoteLiteral(outputPath),
+		"COPY (%s) TO %s (FORMAT CSV, HEADER true, COMPRESSION %s)",
+		selectSQL, sqlutil.QuoteLiteral(outputPath), compression,
 	))
 }
 

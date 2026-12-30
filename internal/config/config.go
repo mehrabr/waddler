@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -92,10 +95,31 @@ func Load(path string) (*Pipeline, error) {
 		return nil, fmt.Errorf("cannot read pipeline file %q: %w", path, err)
 	}
 	var p Pipeline
-	if err := yaml.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("invalid YAML in %q: %w", path, err)
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	// Without this, a misspelled key such as "validates" is ignored, and the
+	// checks under it never run.
+	dec.KnownFields(true)
+	if err := dec.Decode(&p); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("invalid YAML in %q: %s", path, unknownKey.ReplaceAllStringFunc(err.Error(), nameKey))
+	}
+	var rest any
+	if err := dec.Decode(&rest); !errors.Is(err, io.EOF) && (err != nil || rest != nil) {
+		return nil, fmt.Errorf("invalid YAML in %q: a file holds one pipeline; remove the second one, after ---", path)
 	}
 	return &p, validate(&p)
+}
+
+// unknownKey matches the yaml package's message, which names a Go type.
+var unknownKey = regexp.MustCompile(`field (.+) not found in type config\.\w+`)
+var plainKey = regexp.MustCompile(`^\w{1,40}$`)
+
+// nameKey does not repeat a key that is not a plain word. Without a space after
+// the colon, {dsn:postgres://user:password@host} is one key.
+func nameKey(message string) string {
+	if key := unknownKey.FindStringSubmatch(message)[1]; plainKey.MatchString(key) {
+		return fmt.Sprintf("unknown key %q", key)
+	}
+	return "unknown key (not shown, it may hold a password); check the space after each colon"
 }
 
 var validSourceTypes = map[string]bool{
@@ -155,6 +179,19 @@ func validate(p *Pipeline) error {
 		}
 	}
 
+	for i, a := range p.Validate {
+		rule := fmt.Sprintf("validate rule #%d", i+1)
+		if a.Name != "" {
+			rule = fmt.Sprintf("validate rule %q", a.Name)
+		}
+		if strings.TrimSpace(a.SQL) == "" {
+			return fmt.Errorf("%s has no 'sql'", rule)
+		}
+		if a.Expect == nil && a.ExpectMin == nil && a.ExpectMax == nil {
+			return fmt.Errorf("%s would always pass: add expect, expect_min or expect_max", rule)
+		}
+	}
+
 	if !validOutputTypes[p.Output.Type] {
 		return fmt.Errorf("output type %q is not supported (valid: parquet, csv, motherduck)", p.Output.Type)
 	}
@@ -162,6 +199,9 @@ func validate(p *Pipeline) error {
 	case "parquet", "csv":
 		if p.Output.Path == "" {
 			return fmt.Errorf("output (type=%s) requires a 'path'", p.Output.Type)
+		}
+		if p.Output.Mode != "" && p.Output.Mode != "replace" {
+			return fmt.Errorf("output mode %q is only for motherduck: a %s output always replaces the file", p.Output.Mode, p.Output.Type)
 		}
 		if p.Output.Type == "parquet" {
 			if err := CheckCompression(p.Output.Compression); err != nil {

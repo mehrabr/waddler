@@ -193,6 +193,25 @@ Some of these pipelines ran before but lost rows without saying so.
 
 ---
 
+# Phase 5 — checks that cannot be skipped
+
+- **A misspelled key now fails.** Before, `validates:` or `expected:` was ignored,
+  so the checks never ran and the pipeline was reported as valid. A rule with no
+  SQL or no expectation fails too, and so does a second pipeline in one file.
+  A pipeline file with keys of its own now needs them removed or turned into
+  comments.
+- **A killed run no longer leaves part of a file under the output's name**, and
+  two runs that write the same file no longer mix their results. The last one to
+  finish wins. If the output path is a link, the file it points to is replaced
+  and the link stays.
+- An output path that starts with `~/` no longer creates a folder named `~`.
+- **`mode: append` on a `parquet` or `csv` output fails.** Before, it was ignored
+  and the file was replaced.
+- The README no longer says "zero-code" or "one static binary". You write the
+  SQL, and the binary needs the C++ and C libraries of the system.
+
+---
+
 # Scheduling
 
 - **`waddler serve` skips a run that is due while another is still going.**

@@ -2,8 +2,10 @@ package loader
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
@@ -16,22 +18,74 @@ import (
 // human-readable description of where it went.
 func Write(eng *engine.Engine, p *config.Pipeline, resultSQL string) (string, error) {
 	out := p.Output
+	if rest, ok := strings.CutPrefix(out.Path, "~/"); ok {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("loader: %w", err)
+		}
+		out.Path = filepath.Join(home, rest)
+	}
 	switch out.Type {
 	case "parquet":
 		if err := ensureDir(out.Path); err != nil {
 			return "", err
 		}
-		return out.Path, eng.ExportParquet(resultSQL, out.Path, out.Compression)
+		return out.Path, replaceFile(out.Path, func(path string) error {
+			return eng.ExportParquet(resultSQL, path, out.Compression)
+		})
 	case "csv":
 		if err := ensureDir(out.Path); err != nil {
 			return "", err
 		}
-		return out.Path, eng.ExportCSV(resultSQL, out.Path)
+		return out.Path, replaceFile(out.Path, func(path string) error {
+			return eng.ExportCSV(resultSQL, path, csvCompression(out.Path))
+		})
 	case "motherduck":
 		return writeMotherDuck(eng, out, resultSQL)
 	default:
 		return "", fmt.Errorf("unknown output type %q", out.Type)
 	}
+}
+
+// replaceFile lets write fill a new file beside path, then renames it to path.
+// So path never holds part of a result, even if waddler is killed or two runs
+// write at once. The new file's name ends in .tmp, so *.csv does not match it.
+func replaceFile(path string, write func(path string) error) error {
+	// These cannot be renamed here: s3:// and other addresses, and /dev/stdout,
+	// which can be a link to a log that others are writing.
+	if strings.Contains(path, "://") || strings.HasPrefix(path, "file:") || strings.HasPrefix(path, "/dev/") {
+		return write(path)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return write(path) // a link to a file that does not exist yet
+		}
+		path = real // keep a link, and replace the file that it names
+	}
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return write(path) // such as a named pipe
+	}
+	tmp := fmt.Sprintf("%s.%08x.tmp", path, rand.Uint32())
+	defer os.Remove(tmp) // does nothing after the rename
+	if err := write(tmp); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("loader: %w", err)
+	}
+	return nil
+}
+
+// csvCompression follows the file name, as DuckDB does.
+func csvCompression(path string) string {
+	switch filepath.Ext(path) {
+	case ".gz":
+		return "gzip"
+	case ".zst":
+		return "zstd"
+	}
+	return "none"
 }
 
 func ensureDir(path string) error {

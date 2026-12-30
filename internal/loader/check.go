@@ -23,7 +23,7 @@ func Check(out config.Output) error {
 		return nil
 	}
 	if strings.HasPrefix(out.Path, "~") || strings.Contains(out.Path, ":") {
-		return nil // DuckDB resolves ~/, s3:// and file:
+		return nil // Write resolves ~/, and DuckDB s3:// and file:
 	}
 	if info, err := os.Stat(out.Path); err == nil && info.IsDir() {
 		return fmt.Errorf("loader: %s is a directory; name one file", out.Path)

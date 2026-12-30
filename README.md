@@ -1,9 +1,9 @@
 # waddler
 
-**Zero-code ETL pipelines powered by DuckDB.** Describe a pipeline in one YAML
+**A small runner for DuckDB pipelines.** Describe a pipeline in one YAML
 file — sources, a SQL transform, optional data-quality checks, and an output —
-and `waddler` runs it through an embedded DuckDB. One static binary, no server,
-no orchestration.
+and `waddler` runs it through an embedded DuckDB. You write the SQL. There is no
+server and no orchestration.
 
 ```yaml
 name: monthly-donor-report
@@ -72,7 +72,8 @@ waddler sources                   List supported source and output types
 
 ## Pipeline reference
 
-A pipeline file has up to six top-level keys:
+A pipeline file holds one pipeline, with up to seven top-level keys. A
+misspelled key fails, so a check cannot be skipped by a typing mistake:
 
 - **`name`** (required) — pipeline name, shown in logs and output.
 - **`sources`** (required) — one or more inputs. Each becomes a view named after
@@ -82,6 +83,7 @@ A pipeline file has up to six top-level keys:
 - **`validate`** (optional) — data-quality rules run before the output is
   written. If any fail, nothing is written.
 - **`output`** (required) — where the result goes.
+- **`description`** (optional) — a note for people. waddler does not use it.
 - **`schedule`** (optional) — a cron expression for `waddler serve`.
 
 ### Sources
@@ -150,6 +152,10 @@ sources do not accept `options`. Column types come from the whole file.
 | `csv` | `path` | header row included |
 | `motherduck` | `table` | `mode`: `replace` (default) or `append`; optional `database` |
 
+A local file is written under a temporary name that ends in `.tmp`, then renamed.
+A run that is killed can leave that `.tmp` file, but never a partial result under
+the real name. Paths that start with `/dev/` or `file:` are written directly. A `.csv.gz` or `.csv.zst` path is compressed.
+
 ### Validation
 
 Each rule runs a SQL query that returns a single number and compares it to an
@@ -166,7 +172,8 @@ validate:
     expect_min: 1
 ```
 
-Supported checks: `expect` (exact), `expect_min`, `expect_max`. All failing
+Supported checks: `expect` (exact), `expect_min`, `expect_max`. Each rule needs
+at least one. All failing
 rules are reported together.
 
 ### Scheduling

@@ -482,3 +482,52 @@ func TestSources_ListsTypes(t *testing.T) {
 		t.Errorf("listed types = %v, want %v\nstdout:\n%s", got, want, r.stdout)
 	}
 }
+
+func TestRun_KilledRunLeavesNoPartialOutput(t *testing.T) {
+	file, output := pipeline{transform: "SELECT i, 'row ' || i AS label FROM range(30000000) r(i)"}.write(t)
+	cmd := exec.Command(waddlerBin, "run", file)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	for started := false; !started; time.Sleep(5 * time.Millisecond) {
+		select {
+		case err := <-exited:
+			t.Fatalf("the run ended before it could be killed: %v", err)
+		default:
+		}
+		entries, _ := os.ReadDir(filepath.Dir(output))
+		for _, e := range entries {
+			info, err := e.Info()
+			started = started || err == nil && info.Size() > 1<<20
+		}
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-exited
+	wantNoFile(t, output)
+}
+
+func TestRun_HomeFolderOutput(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	file, _ := pipeline{output: "~/reports/totals.csv"}.write(t)
+	waddler(t, "run", file).wantExit(t, 0)
+	if _, err := os.Stat(filepath.Join(home, "reports", "totals.csv")); err != nil {
+		t.Error(err)
+	}
+}
+
+// Standard output is often a log that other programs add to.
+func TestRun_StdoutKeepsTheLog(t *testing.T) {
+	file, _ := pipeline{output: "/dev/stdout"}.write(t)
+	log := filepath.Join(t.TempDir(), "log")
+	cmd := exec.Command("sh", "-c", `"$0" run "$1" >"$2" 2>/dev/null && echo after >>"$2"`, waddlerBin, file, log)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got, _ := os.ReadFile(log)
+	wantContains(t, "log", string(got), "after") // lost if the run renames a file over the log
+}

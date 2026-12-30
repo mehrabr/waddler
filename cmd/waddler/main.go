@@ -20,7 +20,7 @@ var version = "dev"
 func main() {
 	root := &cobra.Command{
 		Use:     "waddler",
-		Short:   "Zero-code ETL pipelines powered by DuckDB",
+		Short:   "Run a DuckDB pipeline from one YAML file",
 		Version: version,
 	}
 	root.AddCommand(cmdRun(), cmdValidate(), cmdServe(), cmdSources())

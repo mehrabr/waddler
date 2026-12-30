@@ -235,6 +235,46 @@ output:
 	}
 }
 
+func TestLoad_NothingIsIgnored(t *testing.T) {
+	const good = `name: p
+sources: [{name: t, type: csv, path: in.csv}]
+transform: SELECT * FROM t
+validate: [{name: rows, sql: "SELECT 1", expect: 1}]
+output: {type: csv, path: out.csv}
+`
+	if _, err := config.Load(writeTmp(t, good)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(writeTmp(t, good+"---\n# the end\n")); err != nil {
+		t.Errorf("a comment after --- failed: %v", err)
+	}
+	tests := []struct{ name, old, new, want string }{
+		{"top-level key", "validate:", "validates:", `line 4: unknown key "validates"`},
+		{"rule key", "expect: 1", "expected: 1", `unknown key "expected"`},
+		{"source key", "path: in.csv", "path: in.csv, delim: ','", `unknown key "delim"`},
+		{"output key", "path: out.csv", "path: out.csv, compresion: gzip", `unknown key "compresion"`},
+		{"rule without expectation", ", expect: 1", "", `rule "rows" would always pass`},
+		{"empty expectation", "expect: 1", "expect: ", `rule "rows" would always pass`},
+		{"rule without SQL", `sql: "SELECT 1", `, "", `rule "rows" has no 'sql'`},
+		{"rule without name or SQL", `name: rows, sql: "SELECT 1", `, "", "rule #1 has no 'sql'"},
+		{"append to a file", "path: out.csv", "path: out.csv, mode: append", "only for motherduck"},
+		{"DSN as a key", "name: t,", "'dsn:postgres://u:hunter2@h/d': x, name: t,", "unknown key (not shown"},
+		{"second pipeline", "output: {type: csv, path: out.csv}\n", "output: {type: csv, path: out.csv}\n---\nname: q\n", "one pipeline"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changed := strings.Replace(good, tt.old, tt.new, 1)
+			if changed == good {
+				t.Fatal("the test changed nothing")
+			}
+			_, err := config.Load(writeTmp(t, changed))
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoad_ParquetCompression(t *testing.T) {
 	for compression, valid := range map[string]bool{
 		`""`: true, "snappy": true, "zstd": true, "gzip": true, "lz4": true, "uncompressed": true,
