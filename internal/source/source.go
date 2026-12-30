@@ -208,14 +208,15 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		}
 	}
 
-	if err := checkPacked(file); err != nil {
+	oneThread, err := quotedLineBreak(file)
+	if err != nil {
 		return "", err
 	}
 
 	// Find the first row, to skip blank lines above it too. DuckDB does not
 	// count comments in skip, so neither does above.
-	comment = sqlutil.QuoteLiteral(comment)
-	isRow := fmt.Sprintf("(%s = '' OR NOT starts_with(coalesce(line, ''), %s))", comment, comment)
+	commentArg := sqlutil.QuoteLiteral(comment)
+	isRow := fmt.Sprintf("(%s = '' OR NOT starts_with(coalesce(line, ''), %s))", commentArg, commentArg)
 	above, err := eng.ScalarInt64(fmt.Sprintf(`SELECT coalesce((SELECT rows - 1 FROM (
 		SELECT line, row_number() OVER () AS n, count(*) FILTER (WHERE %s) OVER (ROWS UNBOUNDED PRECEDING) AS rows
 		FROM read_csv(%s, auto_detect = false, columns = {'line': 'VARCHAR'}, delim = '%s', quote = '', escape = '',
@@ -230,7 +231,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	if above < 0 {
 		return "", errEmpty
 	}
-	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, comment)
+	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, commentArg)
 	args := fixed + delimArg
 	if escapeIsUnused(file) {
 		args += ", escape = ''"
@@ -240,6 +241,11 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	if err != nil {
 		return "", csvError(err)
 	}
+	// With another escape character, quotesClose could miss that rows are left out.
+	oneThread = oneThread && (found.escape == `"` || found.escape == "")
+	if oneThread {
+		fixed += ", parallel = false"
+	}
 	if len(found.columns) == 1 {
 		detected := ", escape = " + sqlutil.QuoteLiteral(found.escape)
 		args = fixed + delimArg
@@ -247,8 +253,11 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 			detected += `, new_line = '\r\n'`
 		}
 		for _, delim := range delims {
-			_, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + fixed + detected + ", delim = " + sqlutil.QuoteLiteral(delim) +
-				", auto_detect = false, header = false, columns = {'line': 'VARCHAR'})")
+			one := fixed + detected + ", delim = " + sqlutil.QuoteLiteral(delim) + ", auto_detect = false, header = false, columns = {'line': 'VARCHAR'}"
+			rows, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + one + ")")
+			if err == nil && oneThread && !quotesClose(eng, one, rows) {
+				err = fmt.Errorf("CSV Error on Line: %d", rows+1)
+			}
 			if err != nil {
 				line := csvLine.FindStringSubmatch(err.Error())
 				if line == nil {
@@ -268,13 +277,16 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	}
 	// The sniffer reads only the start of the file. Counting checks every row.
 	rows, plain := countPlain(eng, fixed, found)
-	if plain != nil && !slices.Contains(plain, false) {
-		return found.read(fixed), nil
-	}
 	if plain == nil {
 		if rows, err = eng.ScalarInt64("SELECT count(*) FROM read_csv(" + found.read(fixed) + ")"); err != nil {
 			return "", csvError(err)
 		}
+	}
+	if oneThread && !quotesClose(eng, found.asText().read(fixed), rows) {
+		return "", csvError(fmt.Errorf("a quote in row %d does not close", rows+1))
+	}
+	if plain != nil && !slices.Contains(plain, false) {
+		return found.read(fixed), nil
 	}
 	if err := csvTypes(eng, fixed, args, rows, plain, &found); err != nil {
 		return "", csvError(err)
@@ -358,15 +370,12 @@ func countPlain(eng *engine.Engine, fixed string, found csvFormat) (rows int64, 
 	if len(found.columns) < 2 || found.dates != "" {
 		return 0, nil
 	}
-	text := found
-	text.columns = slices.Clone(found.columns)
 	hasText, tests := make([]string, len(found.columns)), make([]string, len(found.columns))
 	for i, c := range found.columns {
 		if plainValue[c.Type] == "" {
 			return 0, nil
 		}
 		name := sqlutil.QuoteIdent(c.Name)
-		text.columns[i].Type = "VARCHAR"
 		hasText[i] = "count(nullif(" + name + ", '')) > 0"
 		tests[i] = "coalesce(bool_and(coalesce(" + fmt.Sprintf(plainValue[c.Type], name) + ", " + name + " IS NULL)), true)"
 	}
@@ -378,7 +387,7 @@ func countPlain(eng *engine.Engine, fixed string, found csvFormat) (rows int64, 
 		}
 		return rows, results
 	}
-	file := "read_csv(" + text.read(fixed) + ")"
+	file := "read_csv(" + found.asText().read(fixed) + ")"
 	_, start := scan("(SELECT * FROM "+file+" LIMIT 2000)", append(hasText, tests...))
 	if start == nil || slices.Contains(start[len(hasText):], false) {
 		return 0, nil
@@ -489,7 +498,7 @@ func csvError(err error) error {
 // checkJSON fails on a blank file, and on an array without its closing bracket:
 // DuckDB loads one that is cut off after a comma.
 func checkJSON(file string) error {
-	first, last, err := readEnds(file)
+	first, last, err := readEnds(file, func([]byte) {})
 	switch {
 	case err != nil:
 		return err
@@ -501,22 +510,114 @@ func checkJSON(file string) error {
 	return nil
 }
 
-// checkPacked fails if a gzip or zstd file is cut off or corrupt. DuckDB loads part of one.
-func checkPacked(file string) error {
+// DuckDB splits a file between threads only above 8,000,000 bytes, unpacked.
+var csvSplit int64 = 7 << 20
+
+// quotedLineBreak reports whether a CSV file that DuckDB splits has a line break inside
+// quotes. Such a file must be read on one thread. Otherwise each thread starts at a line
+// that looks like a row, which can be inside a quoted value. Then the read fails, or a
+// LIMIT ends it before DuckDB notices and it returns wrong rows without an error.
+//
+// It also fails if a gzip or zstd file is cut off or corrupt. DuckDB loads part of one.
+func quotedLineBreak(file string) (found bool, err error) {
 	f, err := os.Open(file)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
-	magic := make([]byte, 2)
-	if _, err := io.ReadFull(f, magic); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return err
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
 	}
-	if string(magic) != "\x1f\x8b" && !strings.HasSuffix(file, ".zst") {
-		return nil
+	var scan quoteScan
+	buf := make([]byte, 1<<16)
+	for first := true; ; first = false {
+		n, err := f.Read(buf)
+		if first && (bytes.HasPrefix(buf[:n], []byte("\x1f\x8b")) || strings.HasSuffix(file, ".zst")) {
+			var size int64
+			_, _, err := readEnds(file, func(text []byte) {
+				size += int64(len(text))
+				found = found || scan.lineBreak(text)
+			})
+			return found && size > csvSplit, err
+		}
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		if err == io.EOF || info.Size() <= csvSplit {
+			return false, nil
+		}
+		if scan.lineBreak(buf[:n]) {
+			return true, nil
+		}
 	}
-	_, _, err = readEnds(file)
-	return err
+}
+
+// quoteScan looks for a line that ends inside quotes. Nearly always that is a line with
+// an odd number of quotes, and counting them is quick. A line that it misses is read as
+// if there were none.
+type quoteScan struct {
+	newLine []byte
+	open    bool // inside quotes
+	last    byte
+}
+
+// lineBreak reads the next part of the file.
+func (q *quoteScan) lineBreak(text []byte) bool {
+	if q.newLine == nil {
+		q.newLine = []byte{'\n'}
+		if bytes.IndexByte(text, '\n') < 0 && bytes.IndexByte(text, '\r') >= 0 {
+			q.newLine = []byte{'\r'}
+		}
+	}
+	for first := true; ; first = false {
+		line, rest, ended := bytes.Cut(text, q.newLine)
+		if first || !ended || bytes.Count(line, []byte{'"'})%2 == 1 {
+			q.follow(line)
+		}
+		if !ended {
+			return false
+		}
+		if q.open {
+			return true
+		}
+		q.last = '\n'
+		text = rest
+	}
+}
+
+func (q *quoteScan) follow(line []byte) {
+	for len(line) > 0 {
+		before, after, quote := bytes.Cut(line, []byte{'"'})
+		if len(before) > 0 {
+			q.last = before[len(before)-1]
+		}
+		if !quote {
+			return
+		}
+		if q.open || q.last < '0' || q.last > '9' { // not 5" pipe, where the quote does not open a value
+			q.open = !q.open
+		}
+		q.last = '"'
+		line = after
+	}
+}
+
+// quotesClose reports whether DuckDB read the whole file as rows on one thread. After
+// a quote that does not close, it leaves out the rest without an error. If told to
+// accept such a quote, it reads the rest as one more row.
+func quotesClose(eng *engine.Engine, args string, rows int64) bool {
+	all, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + args + ", strict_mode = false, null_padding = true)")
+	return err == nil && all == rows
+}
+
+// asText returns the format with every column as text.
+func (f csvFormat) asText() csvFormat {
+	f.columns = slices.Clone(f.columns)
+	for i := range f.columns {
+		f.columns[i].Type = "VARCHAR"
+	}
+	return f
 }
 
 // isoValue is the text of a date or time that DuckDB reads alike with and without
@@ -664,7 +765,7 @@ func fixJSONTypes(eng *engine.Engine, name, path string) (fixed bool, err error)
 
 // readEnds reads a whole file, unpacking gzip and zstd, and returns its first and
 // last bytes that are not space, or 0. It fails if packed data is cut off or corrupt.
-func readEnds(file string) (first, last byte, err error) {
+func readEnds(file string, each func([]byte)) (first, last byte, err error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return 0, 0, err
@@ -686,6 +787,7 @@ func readEnds(file string) (first, last byte, err error) {
 	}
 	for buf := make([]byte, 1<<16); ; {
 		n, err := r.Read(buf)
+		each(buf[:n])
 		text := bytes.TrimSpace(bytes.TrimPrefix(buf[:n], []byte("\ufeff")))
 		if len(text) > 0 {
 			if first == 0 {
