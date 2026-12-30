@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -65,5 +66,20 @@ func TestMaterialize_TwoStatementsFail(t *testing.T) {
 		if got, err := materialize(t, query); err == nil || !strings.Contains(err.Error(), "syntax error") {
 			t.Errorf("%q: got %q, error %v, want a syntax error", query, got, err)
 		}
+	}
+}
+
+// A change of the second file must not be missed because the first is fine.
+func TestOnChange_CallsAll(t *testing.T) {
+	var eng engine.Engine
+	fine := func() error { return nil }
+	fail := func(text string) func() error { return func() error { return errors.New(text) } }
+	eng.OnChange(fine, fine)
+	eng.OnChange(fail("refresh"), fail("unchanged"))
+	if err := eng.Refresh(); err == nil || err.Error() != "refresh" {
+		t.Errorf("Refresh: %v", err)
+	}
+	if err := eng.Unchanged(); err == nil || err.Error() != "unchanged" {
+		t.Errorf("Unchanged: %v", err)
 	}
 }

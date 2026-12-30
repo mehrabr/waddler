@@ -199,6 +199,23 @@ output:
 	}
 }
 
+func TestLoad_MotherDuckSource_Token(t *testing.T) {
+	for token, valid := range map[string]bool{"literal-secret-token": false, "${MOTHERDUCK_TOKEN}": true, "": true} {
+		_, err := config.Load(writeTmp(t, `
+name: md-source
+sources: [{name: s1, type: motherduck, table: t, token: "`+token+`"}]
+transform: SELECT * FROM s1
+output: {type: csv, path: out.csv}
+`))
+		if valid && err != nil {
+			t.Errorf("token %q: %v", token, err)
+		}
+		if !valid && (err == nil || !strings.Contains(err.Error(), "must reference an environment variable") || strings.Contains(err.Error(), token)) {
+			t.Errorf("token %q: error = %v", token, err)
+		}
+	}
+}
+
 func TestLoad_MotherDuckOutput_EnvTokenAllowed(t *testing.T) {
 	path := writeTmp(t, `
 name: md-env-token
