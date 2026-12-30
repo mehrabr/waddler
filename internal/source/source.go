@@ -367,8 +367,10 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	cut := strings.LastIndex(info, ";")
 	casts := info[:cut]
-	if err := splitScans(eng, info[cut+1:]); err != nil {
-		return fmt.Errorf("source %q: %w", s.Name, err)
+	if !s.StopsEarly { // DuckDB reads each open query to its end, even after a LIMIT is met
+		if err := splitScans(eng, info[cut+1:]); err != nil {
+			return fmt.Errorf("source %q: %w", s.Name, err)
+		}
 	}
 	if casts != "" {
 		casts = " REPLACE (" + casts + ")"

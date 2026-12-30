@@ -15,6 +15,7 @@ import (
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
+	"github.com/mehrabr/waddler/internal/runner"
 	"github.com/mehrabr/waddler/internal/source"
 )
 
@@ -403,7 +404,7 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		tables  []string // registered in this order; the first is read
-		options string   // PGOPTIONS
+		options string   // PGOPTIONS, or "LIMIT" for a pipeline that stops early
 		want    int64
 	}{
 		{[]string{"large"}, "", 16}, // 1300 without splitScans
@@ -417,14 +418,18 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 		{[]string{"large"}, "-c statement_timeout=60s", 1299},
 		{[]string{"large"}, "-c idle_in_transaction_session_timeout=60s", 1299},
 		{[]string{"large"}, "-c idle_in_transaction_session_timeout=1d", 16},
+		{[]string{"large"}, "LIMIT", 1300},
 	} {
 		t.Run(strings.TrimSpace(strings.Join(tt.tables, "+")+" "+tt.options), func(t *testing.T) {
-			t.Setenv("PGOPTIONS", tt.options)
+			stopsEarly := tt.options == "LIMIT"
+			if !stopsEarly {
+				t.Setenv("PGOPTIONS", tt.options)
+			}
 			eng := newEngine(t)
 			for _, table := range tt.tables {
 				if err := source.Register(eng, config.Source{
 					Name: table, Type: "postgres", DSN: dsn, Table: table,
-					Options: map[string]string{"schema": schema},
+					Options: map[string]string{"schema": schema}, StopsEarly: stopsEarly,
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -445,6 +450,28 @@ func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
 				t.Errorf("sent %d queries, want %d", n, tt.want)
 			}
 		})
+	}
+
+	// The runner looks for LIMIT and similar words in the transform and the checks.
+	for _, tt := range []struct{ where, check, want string }{
+		{"id = 7", "SELECT 1", "81250"},
+		{"lower(label) = 'large7' LIMIT 1", "SELECT 1", "1000"},
+		{"id = 7", "SELECT count(*) WHERE EXISTS (FROM large)", "1000"},
+	} {
+		out := filepath.Join(t.TempDir(), "out.csv")
+		if _, err := runner.Run(&config.Pipeline{
+			Name: "pages",
+			Sources: []config.Source{{Name: "large", Type: "postgres", DSN: dsn, Table: "large",
+				Options: map[string]string{"schema": schema}}},
+			Transform: "SELECT current_setting('pg_pages_per_task') AS pages FROM large WHERE " + tt.where,
+			Validate:  []config.Assertion{{Name: "c", SQL: tt.check}},
+			Output:    config.Output{Type: "csv", Path: out},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(out); err != nil || string(got) != "pages\n"+tt.want+"\n" {
+			t.Errorf("%s, check %s: got %q, error %v; want %s", tt.where, tt.check, got, err, tt.want)
+		}
 	}
 }
 

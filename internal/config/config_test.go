@@ -260,3 +260,23 @@ output:
 		}
 	}
 }
+
+func TestPipeline_StopsEarly(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"SELECT * FROM s LIMIT 10":                      true,
+		"select * from s\nlimit\n10":                    true,
+		"SELECT * FROM s WHERE id<5LIMIT 10":            true,
+		"SELECT * FROM s FETCH FIRST 10 ROWS ONLY":      true,
+		"SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM s)":    true,
+		"SELECT credit_limit, limits FROM s":            false,
+		"SELECT * FROM s WHERE id IN (1, 2) ORDER BY 1": false,
+	} {
+		if got := (&config.Pipeline{Transform: sql}).StopsEarly(); got != want {
+			t.Errorf("transform %s: got %v, want %v", sql, got, want)
+		}
+		p := config.Pipeline{Transform: "SELECT * FROM s", Validate: []config.Assertion{{SQL: sql}}}
+		if got := p.StopsEarly(); got != want {
+			t.Errorf("check %s: got %v, want %v", sql, got, want)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +30,9 @@ type Source struct {
 	Database string            `yaml:"database"` // motherduck
 	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
+
+	// StopsEarly is Pipeline.StopsEarly, for the postgres source.
+	StopsEarly bool `yaml:"-"`
 }
 
 type Output struct {
@@ -53,6 +57,20 @@ type Assertion struct {
 // HasSchedule reports whether the pipeline has a cron schedule configured.
 func (p *Pipeline) HasSchedule() bool {
 	return strings.TrimSpace(p.Schedule) != ""
+}
+
+// The words in SQL that can end a read before the last row. No other form tested
+// did, such as IN, a semi join, OFFSET or SAMPLE.
+var stopsEarly = regexp.MustCompile(`(?i)(^|[^a-z_])(limit|fetch|exists)\b`)
+
+// StopsEarly reports whether the pipeline's SQL may stop before it has read a
+// whole source. It also says yes when a comment or a column has one of the words.
+func (p *Pipeline) StopsEarly() bool {
+	sql := p.Transform
+	for _, a := range p.Validate { // a check can read a source too
+		sql += "\n" + a.SQL
+	}
+	return stopsEarly.MatchString(sql)
 }
 
 func Load(path string) (*Pipeline, error) {

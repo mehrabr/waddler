@@ -200,6 +200,8 @@ Some of these pipelines ran before but lost rows without saying so.
   - tables under 16,000 pages (about 130 MB)
   - every table, when the Postgres session has a `statement_timeout`, or an
     `idle_in_transaction_session_timeout` under one hour. A longer query could hit it.
+  - every table, when the transform or a check has the word `LIMIT`, `FETCH` or
+    `EXISTS`. DuckDB reads each open query to its end, even after it has enough rows.
   - a table whose name in the pipeline differs in upper or lower case
   - a large table, when the same pipeline also reads one of 2,000 to 16,000 pages
 - Without an `ORDER BY`, rows from a large table may come in a different order
