@@ -4,13 +4,16 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/robfig/cron/v3"
 	"github.com/spf13/cobra"
 
 	"github.com/mehrabr/waddler/internal/config"
+	"github.com/mehrabr/waddler/internal/engine"
 	"github.com/mehrabr/waddler/internal/runner"
 )
 
@@ -18,6 +21,7 @@ import (
 var version = "dev"
 
 func main() {
+	cleanUpOnSignal()
 	root := &cobra.Command{
 		Use:     "waddler",
 		Short:   "Run a DuckDB pipeline from one YAML file",
@@ -28,6 +32,25 @@ func main() {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
+}
+
+// cleanUpOnSignal removes what DuckDB wrote to disk when waddler is stopped with
+// Ctrl+C or kill, and then lets the signal end the process.
+func cleanUpOnSignal() {
+	stop := make(chan os.Signal, 1)
+	for _, s := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
+		if !signal.Ignored(s) { // as under nohup
+			signal.Notify(stop, s)
+		}
+	}
+	go func() {
+		s := <-stop
+		signal.Reset() // a second Ctrl+C does not wait
+		engine.RemoveSpillFolders()
+		if self, err := os.FindProcess(os.Getpid()); err != nil || self.Signal(s) != nil {
+			os.Exit(1) // Windows cannot send itself a signal
+		}
+	}()
 }
 
 func cmdRun() *cobra.Command {

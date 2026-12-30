@@ -156,6 +156,14 @@ A local file is written under a temporary name that ends in `.tmp`, then renamed
 A run that is killed can leave that `.tmp` file, but never a partial result under
 the real name. Paths that start with `/dev/` or `file:` are written directly. A `.csv.gz` or `.csv.zst` path is compressed.
 
+### Data that does not fit in memory
+
+DuckDB moves such data to disk. Each run uses its own folder, `.waddler-spill-*`, in
+the working directory, or in the system's temp folder if it cannot create one there.
+The folder is removed when the run ends or is stopped with Ctrl+C. After `kill -9`, a
+crash, or a log that is cut short (`2>&1 | head`) it stays until you delete it. It
+holds rows of your data without encryption; only your user can open it.
+
 ### Validation
 
 Each rule runs a SQL query that returns a single number and compares it to an

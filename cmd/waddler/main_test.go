@@ -10,8 +10,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -407,6 +409,7 @@ func TestServe_RunsDoNotOverlap(t *testing.T) {
 	file, output := pipeline{donations: donations, extra: `schedule: "@every 1s"`}.write(t)
 	log := &logFile{}
 	cmd := exec.Command(waddlerBin, "serve", file)
+	cmd.Dir = dir
 	cmd.Stderr = log
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -486,6 +489,7 @@ func TestSources_ListsTypes(t *testing.T) {
 func TestRun_KilledRunLeavesNoPartialOutput(t *testing.T) {
 	file, output := pipeline{transform: "SELECT i, 'row ' || i AS label FROM range(30000000) r(i)"}.write(t)
 	cmd := exec.Command(waddlerBin, "run", file)
+	cmd.Dir = t.TempDir()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -530,4 +534,49 @@ func TestRun_StdoutKeepsTheLog(t *testing.T) {
 	}
 	got, _ := os.ReadFile(log)
 	wantContains(t, "log", string(got), "after") // lost if the run renames a file over the log
+}
+
+// A run that is stopped removes its folder for data that does not fit in memory.
+func TestRun_StoppedRunLeavesNoSpillFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot send these signals")
+	}
+	const slow = "SELECT sum(sqrt(i)) AS n FROM range(1000000000000) r(i)"
+	dir := t.TempDir()
+	folders := func(pattern string) []string {
+		found, err := filepath.Glob(filepath.Join(dir, ".waddler-spill-*", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		file, _ := pipeline{transform: slow}.write(t)
+		cmd := exec.Command(waddlerBin, "run", file)
+		cmd.Dir = dir
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for len(folders("")) != 1 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		found := folders("")
+		if len(found) == 1 {
+			err := os.WriteFile(filepath.Join(found[0], "duckdb_temp_storage_DEFAULT-0.tmp"), []byte("rows"), 0o600)
+			if err != nil {
+				t.Error(err)
+			}
+		} else {
+			t.Errorf("%v: found %q before the signal, want one folder", sig, found)
+		}
+		_ = cmd.Process.Signal(sig)
+		_ = cmd.Wait()
+		if status := cmd.ProcessState.Sys().(syscall.WaitStatus); status.Signal() != sig {
+			t.Errorf("%v: ended with %v, want that signal", sig, cmd.ProcessState)
+		}
+		if got := folders(""); len(got) != 0 {
+			t.Errorf("%v: left %q", sig, got)
+		}
+	}
 }

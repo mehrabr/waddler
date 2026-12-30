@@ -317,3 +317,22 @@ Some of these pipelines ran before but lost rows without saying so.
 - **Files that write a quote inside quotes as `\"` are read as before**, because that
   count is not reliable for them. A large one with line breaks inside quotes can still
   fail. Writing the quote as `""` avoids it.
+
+---
+
+# Each run has its own folder for data that does not fit in memory
+
+- **Two runs in one working directory no longer damage each other's data.** DuckDB
+  moves data that does not fit in memory to files with fixed names in `.tmp`. When
+  two runs did so at the same time they overwrote each other's files. Usually they
+  crashed, but a run could also succeed with wrong values, or with rows of the other
+  pipeline.
+- **Each run now uses its own folder**, `.waddler-spill-*`, in the working directory,
+  or in the system's temp folder if it cannot create one there. Only the user who
+  runs waddler can open it. It stays empty if all data fits in memory.
+- **The folder is removed when the run ends or is stopped** with Ctrl+C or `kill`.
+  After `kill -9`, a crash, or a log that is cut short (`2>&1 | head`) it stays,
+  with plain rows of your data, until you delete it. Runs in that directory warn about it once it is a day old.
+- **waddler no longer uses or cleans `.tmp`.** Delete one that an earlier version
+  left. If `.tmp` was a link to a larger disk, start waddler in a directory on that
+  disk instead.

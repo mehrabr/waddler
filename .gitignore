@@ -8,6 +8,7 @@
 *.duckdb
 *.duckdb.wal
 output/
+.waddler-spill-*/
 .DS_Store
 .vscode/
 .idea/
