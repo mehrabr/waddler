@@ -333,8 +333,6 @@ func TestMissingArgument(t *testing.T) {
 	}
 }
 
-// A valid schedule blocks until interrupted, so only schedules that must be
-// rejected are tested here.
 func TestServe_RejectsSchedule(t *testing.T) {
 	tests := []struct {
 		name, extra, want string
@@ -355,6 +353,110 @@ func TestServe_RejectsSchedule(t *testing.T) {
 			}
 			wantNoFile(t, output)
 		})
+	}
+}
+
+// logFile collects output from a running command.
+type logFile struct {
+	mu   sync.Mutex
+	text strings.Builder
+}
+
+func (l *logFile) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.Write(p)
+}
+
+func (l *logFile) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.text.String()
+}
+
+// waitFor waits until the log has text at least n times.
+func (l *logFile) waitFor(t *testing.T, text string, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(commandTimeout); strings.Count(l.String(), text) < n; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the log does not have %q %d times:\n%s", text, n, l)
+		}
+	}
+}
+
+// The first run waits on a named pipe until the test writes to it, so it is
+// slow for as long as the test needs.
+func TestServe_RunsDoNotOverlap(t *testing.T) {
+	if err := trackInputs(); err != nil {
+		t.Fatal(err)
+	}
+	const start, done, skip = "starting pipeline", "pipeline complete", "skipped this scheduled run"
+	content, err := os.ReadFile(testdata(t, "donations.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	donations, pipe := filepath.Join(dir, "donations.csv"), filepath.Join(dir, "pipe")
+	if out, err := exec.Command("mkfifo", pipe).CombinedOutput(); err != nil {
+		t.Skipf("this test needs mkfifo: %v\n%s", err, out)
+	}
+	if err := os.Link(pipe, donations); err != nil {
+		t.Fatal(err)
+	}
+
+	file, output := pipeline{donations: donations, extra: `schedule: "@every 1s"`}.write(t)
+	log := &logFile{}
+	cmd := exec.Command(waddlerBin, "serve", file)
+	cmd.Stderr = log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := sync.OnceFunc(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	defer stop()
+
+	log.waitFor(t, skip, 2)
+	if n := strings.Count(log.String(), start); n != 1 {
+		t.Errorf("%d runs started while the first was still going, want 1:\n%s", n, log)
+	}
+	wantContains(t, "log", log.String(), "running_for=")
+	wantNoFile(t, output)
+
+	// Later reads get a normal file, and the first run gets its data.
+	if err := os.WriteFile(donations+".new", content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(donations+".new", donations); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pipe, content, 0); err != nil {
+		t.Fatal(err)
+	}
+	log.waitFor(t, done, 3)
+	stop()
+
+	running := false
+	for _, line := range strings.Split(log.String(), "\n") {
+		switch {
+		case strings.Contains(line, start):
+			if running {
+				t.Fatalf("two runs overlap:\n%s", log)
+			}
+			running = true
+		case strings.Contains(line, done):
+			running = false
+		case strings.Contains(line, "pipeline failed"):
+			t.Fatalf("a run failed:\n%s", log)
+		}
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "name,total,gifts\nAlice Rao,750.00,2\nBob Kim,75.00,1\nCarol Wu,0.00,1\n"; string(got) != want {
+		t.Errorf("output = %q, want %q", got, want)
 	}
 }
 
