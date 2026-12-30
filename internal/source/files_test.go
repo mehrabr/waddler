@@ -345,6 +345,47 @@ func TestCSV_FormatIsDetectedOnce(t *testing.T) {
 	}
 }
 
+// DuckDB tries each escape character unless it is told which one to use. It is told
+// only if the file has nothing to escape.
+func TestCSV_EscapeIsDetectedOnlyIfUsed(t *testing.T) {
+	for content, c := range map[string]struct {
+		want     string
+		detected bool
+	}{
+		"a,b\n1,it's\n":                                              {"a,b: 1,it's", false},
+		"a,b\n1,\"x\"\"y\"\n":                                        {`a,b: 1,x"y`, true},
+		"a,b\n1,\"x\\\"y\"\n2,z\n":                                   {`a,b: 1,x"y / 2,z`, true},
+		"a,b\n1,\"x'\"y\"\n2,z\n":                                    {`a,b: 1,x"y / 2,z`, true},
+		"a|b,c,d\n1|2,\"x\" \"y\",5\n3|4,p,6\n":                      {"a|b,c,d: 1|2,x y,5 / 3|4,p,6", true},
+		"id,name,height\n1,\"Smith\" \"Jr\",5\n2,Jones,6\n3,Lee,7\n": {"id,name,height: 1,Smith Jr,5 / 2,Jones,6 / 3,Lee,7", true},
+	} {
+		t.Run(c.want, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "in.csv")
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := readPath(t, "csv", path, nil); err != nil || got != c.want {
+				t.Errorf("got %q, error %v, want %q", got, err, c.want)
+			}
+			eng, err := engine.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+				t.Fatal(err)
+			}
+			n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'FROM sniff_csv(') AND contains(message, 'in.csv') AND NOT contains(message, 'escape = ')")
+			if err != nil || (n > 0) != c.detected {
+				t.Errorf("%d statements detect the escape character, error %v, want any: %v", n, err, c.detected)
+			}
+		})
+	}
+}
+
 func TestWatch(t *testing.T) {
 	const start = "a,b\n1,2\n"
 	for name, c := range map[string]struct {

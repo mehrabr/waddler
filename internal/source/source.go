@@ -150,6 +150,9 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	}
 	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, comment)
 	args := fixed + delimArg
+	if escapeIsUnused(file) {
+		args += ", escape = ''"
+	}
 
 	found, err := sniffCSV(eng, args)
 	if err != nil {
@@ -157,6 +160,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	}
 	if len(found.columns) == 1 {
 		detected := ", escape = " + sqlutil.QuoteLiteral(found.escape)
+		args = fixed + delimArg
 		if found.newLine == `\r\n` {
 			detected += `, new_line = '\r\n'`
 		}
@@ -228,6 +232,21 @@ func (f csvFormat) read(fixed string) string {
 	}
 	return fmt.Sprintf("%s, delim = %s, escape = %s, new_line = '%s', header = %s, %s%s",
 		fixed, sqlutil.QuoteLiteral(f.delim), sqlutil.QuoteLiteral(f.escape), f.newLine, f.header, schema, f.dates)
+}
+
+// escapeIsUnused reports whether a small file has no quote and no backslash.
+// DuckDB looks for an escape character only inside quotes, so every escape
+// setting reads such a file alike, and it need not try each one. That is most of
+// the time it takes to detect a format. One quote is enough to need the setting:
+// "x" "y" is read as x y with some settings and fails with others.
+func escapeIsUnused(file string) bool {
+	info, err := os.Stat(file)
+	if err != nil || info.Size() > 4<<20 || strings.HasSuffix(file, ".gz") || strings.HasSuffix(file, ".zst") {
+		return false
+	}
+	text, err := os.ReadFile(file)
+	packed := bytes.HasPrefix(text, []byte("\x1f\x8b")) // whatever its name
+	return err == nil && !packed && !bytes.ContainsAny(text, "\"\\")
 }
 
 // sampleRows is fewer rows than the sniffer reads by default, 20480.
