@@ -202,5 +202,7 @@ Some of these pipelines ran before but lost rows without saying so.
   seconds.** Before, the run waited forever. `connect_timeout` in the DSN,
   `PGCONNECT_TIMEOUT` and service files still decide when they are used.
 - **A Postgres server that disappears during a read fails after about 5
-  minutes.** Before, it took over 2 hours. A server that freezes while its
-  machine still answers is not noticed. See "Scheduling" in the README.
+  minutes.** Before, it took over 2 hours. A server or proxy that freezes
+  while its machine still answers is not noticed. Runs due after that used to
+  start anyway. Now they are skipped until `waddler` is restarted, and the log
+  says so each time. See "Scheduling" in the README.
