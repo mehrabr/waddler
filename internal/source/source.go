@@ -14,6 +14,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
+	"github.com/mehrabr/waddler/internal/secret"
 	"github.com/mehrabr/waddler/internal/sqlutil"
 )
 
@@ -59,7 +60,7 @@ func Check(s config.Source) error {
 	case "postgres":
 		_, err = expandDSN(s)
 	case "motherduck":
-		_, err = motherduckToken(s.Token)
+		_, err = secret.MotherDuckToken(s.Token)
 	}
 	return named(s, err)
 }

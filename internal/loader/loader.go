@@ -101,7 +101,7 @@ func writeMotherDuck(eng *engine.Engine, out config.Output, resultSQL string) (s
 	if out.Table == "" {
 		return "", fmt.Errorf("motherduck output requires a 'table' field")
 	}
-	token, err := motherduckToken(out.Token)
+	token, err := secret.MotherDuckToken(out.Token)
 	if err != nil {
 		return "", fmt.Errorf("motherduck output: %w", err)
 	}
@@ -143,14 +143,4 @@ func writeTo(eng *engine.Engine, target, mode, resultSQL string) error {
 		return fmt.Errorf("write: %w", err)
 	}
 	return nil
-}
-
-func motherduckToken(field string) (string, error) {
-	if field != "" {
-		return secret.Expand(field)
-	}
-	if tok := os.Getenv("MOTHERDUCK_TOKEN"); tok != "" {
-		return tok, nil
-	}
-	return "", fmt.Errorf("set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field")
 }

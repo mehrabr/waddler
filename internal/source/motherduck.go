@@ -2,7 +2,6 @@ package source
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
@@ -18,7 +17,7 @@ func registerMotherDuck(eng *engine.Engine, s config.Source) error {
 	if s.Table == "" {
 		return fmt.Errorf("motherduck requires a 'table' field")
 	}
-	token, err := motherduckToken(s.Token)
+	token, err := secret.MotherDuckToken(s.Token)
 	if err != nil {
 		return err
 	}
@@ -34,16 +33,4 @@ func registerMotherDuck(eng *engine.Engine, s config.Source) error {
 	}
 	selectSQL := fmt.Sprintf("SELECT * FROM %s.%s", sqlutil.QuoteIdent(alias), sqlutil.QuoteIdent(s.Table))
 	return eng.CreateView(s.Name, selectSQL)
-}
-
-// motherduckToken resolves a token from the (optional) ${VAR} field, falling
-// back to the MOTHERDUCK_TOKEN environment variable.
-func motherduckToken(field string) (string, error) {
-	if field != "" {
-		return secret.Expand(field)
-	}
-	if tok := os.Getenv("MOTHERDUCK_TOKEN"); tok != "" {
-		return tok, nil
-	}
-	return "", fmt.Errorf("set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field")
 }

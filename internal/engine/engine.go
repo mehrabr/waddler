@@ -126,14 +126,6 @@ func (e *Engine) CountTable(name string) (int64, error) {
 	return n, err
 }
 
-// RowCount returns how many rows a SELECT would produce. Retained for
-// compatibility; the runner now materializes the result once and uses
-// CountTable instead.
-func (e *Engine) RowCount(selectSQL string) (int64, error) {
-	var n int64
-	return n, e.db.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM (%s) AS _waddler_src", selectSQL)).Scan(&n)
-}
-
 // Check runs the SQL of a validation rule and returns its number. It refuses
 // anything but one statement that reads.
 //

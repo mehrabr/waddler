@@ -21,3 +21,15 @@ func Expand(s string) (string, error) {
 	}
 	return result, nil
 }
+
+// MotherDuckToken resolves a token from the (optional) ${VAR} field, falling
+// back to the MOTHERDUCK_TOKEN environment variable.
+func MotherDuckToken(field string) (string, error) {
+	if field != "" {
+		return Expand(field)
+	}
+	if tok := os.Getenv("MOTHERDUCK_TOKEN"); tok != "" {
+		return tok, nil
+	}
+	return "", fmt.Errorf("set the MOTHERDUCK_TOKEN environment variable, or a token: ${VAR} field")
+}
