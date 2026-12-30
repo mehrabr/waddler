@@ -45,6 +45,7 @@ func Run(p *config.Pipeline) (*Result, error) {
 	for _, s := range p.Sources {
 		checks = append(checks, source.Watch(s))
 		log.Info("registering source", "name", s.Name, "type", s.Type)
+		s.ReadsAll = p.ReadsAll()
 		if err := source.Register(eng, s); err != nil {
 			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
 		}

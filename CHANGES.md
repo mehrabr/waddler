@@ -210,3 +210,23 @@ Some of these pipelines ran before but lost rows without saying so.
   hours during a read. A server or proxy that freezes while
   its machine still answers is not noticed; the one-hour limit covers that case.
   See "Scheduling" in the README.
+
+---
+
+# Faster lookups in large Postgres tables
+
+- **Reading a few rows from a very large Postgres table sends about 16 queries**,
+  not one for every 1,000 pages (8 MB). On a 5 GB table that was 700 queries, each
+  a round trip. This applies when the pipeline has one source and reads it once, to
+  the end: `SELECT ... FROM source`, then at most `WHERE`, `GROUP BY`, `HAVING` or
+  `ORDER BY`. Everything else is read as before, for example:
+  - a second source, a join, a subquery, a `WITH`, a `LIMIT`, an alias for the
+    source, or a check that reads the source. DuckDB may stop such a read early, and
+    then it still receives the rest of every open query.
+  - tables under 16,000 pages (about 130 MB), and tables never vacuumed or analyzed
+  - a session with a `statement_timeout`, or an `idle_in_transaction_session_timeout`
+    under one hour. A longer query could hit it.
+  - a table whose name in the pipeline differs in upper or lower case, and a role
+    that cannot read `pg_settings`
+- Without an `ORDER BY`, rows from a large table may come in a different order
+  than before. That order was never guaranteed.

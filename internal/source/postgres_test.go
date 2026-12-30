@@ -15,6 +15,7 @@ import (
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
+	"github.com/mehrabr/waddler/internal/runner"
 	"github.com/mehrabr/waddler/internal/source"
 )
 
@@ -378,6 +379,89 @@ func TestPostgres_UsesConfiguredSchema(t *testing.T) {
 	}
 }
 
+// DuckDB splits a table into page ranges and sends a query for each one. Raising
+// relpages makes small tables look large, so the test can count those queries.
+func TestPostgres_LookupInLargeTableSendsFewQueries(t *testing.T) {
+	dsn := testDSN(t)
+	schema := newSchema(t, dsn)
+	namesake := newSchema(t, dsn) // its tiny table "large" must not count
+	for _, table := range []struct {
+		schema, name string
+		pages        int
+	}{{schema, "large", 1_300_000}, {schema, "small", 8_000}, {namesake, "large", 5}} {
+		if err := runPSQL(dsn, fmt.Sprintf(`
+			CREATE TABLE %[1]s.%[2]s (id int PRIMARY KEY, label text) WITH (autovacuum_enabled = false);
+			INSERT INTO %[1]s.%[2]s SELECT i, '%[2]s' || i FROM generate_series(1, 1000) i;
+			UPDATE pg_class SET relpages = %[3]d WHERE oid = '%[1]s.%[2]s'::regclass;`,
+			table.schema, table.name, table.pages)); err != nil {
+			if strings.Contains(err.Error(), "permission denied for table pg_class") {
+				t.Skipf("the role in %s must be a superuser to run this test", postgresDSNVar)
+			}
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		table, options string // options is PGOPTIONS
+		readsAll       bool
+		want           int64
+	}{
+		{"large", "", true, 16},
+		{"large", "", false, 1300},
+		{"small", "", true, 8},
+		// A longer query could hit these timeouts.
+		{"large", "-c statement_timeout=60s", true, 1300},
+		{"large", "-c idle_in_transaction_session_timeout=60s", true, 1300},
+		{"large", "-c idle_in_transaction_session_timeout=1d", true, 16},
+	} {
+		t.Run(fmt.Sprint(tt.table, tt.options, tt.readsAll), func(t *testing.T) {
+			t.Setenv("PGOPTIONS", tt.options)
+			eng := newEngine(t)
+			if err := source.Register(eng, config.Source{
+				Name: "s", Type: "postgres", DSN: dsn, Table: tt.table,
+				Options: map[string]string{"schema": schema}, ReadsAll: tt.readsAll,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.Exec("CALL enable_logging('PostgresQueryLog')"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := eng.ScalarString("SELECT string_agg(label, ',') FROM s WHERE id = 7")
+			if err != nil || got != tt.table+"7" {
+				t.Fatalf("got %q, error %v; want %q", got, err, tt.table+"7")
+			}
+			n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE message LIKE '%COPY (SELECT%'")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != tt.want {
+				t.Errorf("sent %d queries, want %d", n, tt.want)
+			}
+		})
+	}
+
+	// The runner decides from the transform and the checks.
+	for _, tt := range []struct{ where, check, want string }{
+		{"id = 7", "SELECT 1", "81250"},
+		{"lower(label) = 'large7' LIMIT 1", "SELECT 1", "1000"},
+		{"id = 7", "SELECT count(*) FROM large", "1000"},
+	} {
+		out := filepath.Join(t.TempDir(), "out.csv")
+		if _, err := runner.Run(&config.Pipeline{
+			Name: "pages",
+			Sources: []config.Source{{Name: "large", Type: "postgres", DSN: dsn, Table: "large",
+				Options: map[string]string{"schema": schema}}},
+			Transform: "SELECT current_setting('pg_pages_per_task') AS pages FROM large WHERE " + tt.where,
+			Validate:  []config.Assertion{{Name: "c", SQL: tt.check}},
+			Output:    config.Output{Type: "csv", Path: out},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(out); err != nil || string(got) != "pages\n"+tt.want+"\n" {
+			t.Errorf("%s, check %s: got %q, error %v; want %s", tt.where, tt.check, got, err, tt.want)
+		}
+	}
+}
+
 func TestPostgres_MissingTable(t *testing.T) {
 	dsn := testDSN(t)
 	err := source.Register(newEngine(t), config.Source{
@@ -619,6 +703,24 @@ func TestPostgres_PasswordServer(t *testing.T) {
 			}
 			defer assertRows(t, eng, s.name, s.want) // read after all are registered
 		}
+	})
+
+	t.Run("role cannot read pg_settings", func(t *testing.T) {
+		if err := runPSQL(admin, "REVOKE SELECT ON pg_settings FROM PUBLIC"); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := runPSQL(admin, "GRANT SELECT ON pg_settings TO PUBLIC"); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		eng := newEngine(t)
+		if err := source.Register(eng, config.Source{
+			Name: "crm", Type: "postgres", DSN: keyword("user=plain password=SEKRET== dbname=postgres"), Table: "base", ReadsAll: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		assertRows(t, eng, "crm", "1main")
 	})
 
 	t.Run("several hosts, first is silent", func(t *testing.T) {

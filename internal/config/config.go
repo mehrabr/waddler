@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +30,8 @@ type Source struct {
 	Database string            `yaml:"database"` // motherduck
 	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
+
+	ReadsAll bool `yaml:"-"` // Pipeline.ReadsAll, for the postgres source
 }
 
 type Output struct {
@@ -53,6 +56,33 @@ type Assertion struct {
 // HasSchedule reports whether the pipeline has a cron schedule configured.
 func (p *Pipeline) HasSchedule() bool {
 	return strings.TrimSpace(p.Schedule) != ""
+}
+
+// Words, wherever they appear, that can add a second read or stop the first one early.
+var complexSQL = regexp.MustCompile(`(?i)(^|[^a-z_])(limit|fetch|offset|sample|exists|join|union|intersect|except|with|qualify|` +
+	`table|values|pivot|unpivot|describe|summarize|show)\b`)
+var selectWord = regexp.MustCompile(`(?i)(^|[^a-z_])select\b`)
+var fromWord = regexp.MustCompile(`(?i)(^|[^a-z_])from\b`)
+
+// ReadsAll reports whether the pipeline surely reads its one source once and to
+// the end: SELECT ... FROM source, then at most WHERE, GROUP BY or ORDER BY. Any
+// doubt means no. For example, a join can stop early when its other side turns out
+// to be empty. The test is on the text, so a word in a string or a comment can only
+// change a yes to a no.
+func (p *Pipeline) ReadsAll() bool {
+	if len(p.Sources) != 1 {
+		return false
+	}
+	name := regexp.QuoteMeta(p.Sources[0].Name)
+	for _, a := range p.Validate { // a check can read the source too, also as pg_<name>
+		if regexp.MustCompile(`(?i)(^|[^a-z0-9])` + name + `([^a-z0-9]|$)`).MatchString(a.SQL) {
+			return false
+		}
+	}
+	return !complexSQL.MatchString(p.Transform) &&
+		len(selectWord.FindAllString(p.Transform, 2)) < 2 &&
+		len(fromWord.FindAllString(p.Transform, 2)) == 1 &&
+		regexp.MustCompile(`(?i)(^|[^a-z_])from\s+("`+name+`"|`+name+`)\s*(;?\s*$|\s(where|group|order)\b)`).MatchString(p.Transform)
 }
 
 func Load(path string) (*Pipeline, error) {

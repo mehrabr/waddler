@@ -525,9 +525,16 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	table := fmt.Sprintf("%s.%s.%s", alias, sqlutil.QuoteIdent(schema), sqlutil.QuoteIdent(s.Table))
 	// Read enums as text: they sort by label, and an append still works after the enum gains a value.
-	casts, err := eng.ScalarString(`SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
+	enums := `SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
 		replace(column_name, '"', '""'), regexp_extract(column_type, '(\[\])*$')), ', '), '')
-		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`)
+		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`
+	casts, err := "", errors.New("not read yet")
+	if s.ReadsAll {
+		casts, err = readLargeRanges(eng, enums, alias+".pg_catalog.", schema, s.Table)
+	}
+	if err != nil { // also when the role may not read the catalog
+		casts, err = eng.ScalarString(enums)
+	}
 	if err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
@@ -538,6 +545,35 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// readLargeRanges returns the result of the enums query, and sets how many pages of
+// the table each Postgres query reads. DuckDB sends one query per 1,000 pages, even
+// to look up one row by primary key, so a 5 GB table takes 700 round trips. This
+// makes it about 16 queries, enough for the 4 connections DuckDB opens.
+//
+// Only for a table that is read to the end: when DuckDB stops early, it still
+// receives the rest of each open query. The setting stays at 1,000 for a smaller
+// table, and when the session has a timeout that a longer query could hit: one for
+// each statement, or one for a connection that waits in its transaction while the
+// others finish. Some hosts set the second to a day, which is long enough.
+//
+// The transaction saves as many round trips as the catalog queries take. Without
+// it, the driver prepares and runs the enums query in separate transactions.
+func readLargeRanges(eng *engine.Engine, enums, catalog, schema, table string) (string, error) {
+	casts, err := eng.ScalarString(`BEGIN; SET VARIABLE waddler_casts = (` + enums + `);
+		SET VARIABLE waddler_pages = (SELECT max(relpages)
+			FROM ` + catalog + `pg_class c JOIN ` + catalog + `pg_namespace n ON n.oid = c.relnamespace
+			WHERE nspname = ` + sqlutil.QuoteLiteral(schema) + ` AND relname = ` + sqlutil.QuoteLiteral(table) + `
+			AND (SELECT count(*) FROM ` + catalog + `pg_settings WHERE setting <> '0' AND (name = 'statement_timeout'
+				OR name = 'idle_in_transaction_session_timeout' AND TRY_CAST(setting AS BIGINT) < 3600000)) = 0);
+		COMMIT;
+		SET GLOBAL pg_pages_per_task = greatest(1000, coalesce(getvariable('waddler_pages'), 0) // 16);
+		SELECT getvariable('waddler_casts')`)
+	if err != nil {
+		_ = eng.Exec("ROLLBACK")
+	}
+	return casts, err
 }
 
 const quoteHint = "quote a password that has spaces, or percent-encode it in a postgresql:// dsn"
