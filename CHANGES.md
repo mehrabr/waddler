@@ -299,6 +299,27 @@ Some of these pipelines ran before but lost rows without saying so.
 
 ---
 
+# Line breaks inside quotes
+
+- **A valid CSV file over 8 MB with line breaks inside quoted values, such as
+  addresses or messages, no longer fails** with `The Parallel CSV Reader currently
+  does not support a full read` or `Expected Number of Columns`. DuckDB reads a large
+  file on several threads, and each looks for a row to start at. A line inside quotes
+  can look like one.
+- **waddler now looks for a line break inside quotes first, and reads such a file on
+  one thread.** Such files take longer than before if they loaded before, most of all
+  on a machine with many cores. Other files are still read on all threads, and so are
+  files up to about 7 MB, which DuckDB does not split.
+- On one thread DuckDB does not report a quote that never closes: it leaves out the
+  rest of the file. So waddler counts the rows of such a file again with settings that
+  keep the rest, and fails with `a quote in row N does not close` if there are more. N
+  does not count the header.
+- **Files that write a quote inside quotes as `\"` are read as before**, because that
+  count is not reliable for them. A large one with line breaks inside quotes can still
+  fail. Writing the quote as `""` avoids it.
+
+---
+
 # Each run has its own folder for data that does not fit in memory
 
 - **Two runs in one working directory no longer damage each other's data.** DuckDB
