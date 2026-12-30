@@ -40,6 +40,38 @@ func Register(eng *engine.Engine, s config.Source) error {
 	}
 }
 
+// Check finds mistakes in s without reading it: a missing file, a directory in
+// place of a csv or json file, or an unset variable. Register reports the same
+// errors, but only after the sources before s are read.
+func Check(s config.Source) error {
+	var err error
+	switch s.Type {
+	case "csv", "json", "parquet":
+		err = checkPath(s)
+	case "postgres":
+		_, err = expandDSN(s)
+	case "motherduck":
+		if _, err = motherduckToken(s.Token); err != nil {
+			err = fmt.Errorf("source %q: %w", s.Name, err)
+		}
+	}
+	return err
+}
+
+// checkPath takes a path as a name, never as a pattern or an address.
+func checkPath(s config.Source) error {
+	info, err := os.Stat(s.Path)
+	switch {
+	case os.IsNotExist(err):
+		return fmt.Errorf("source %q: file not found: %s", s.Name, s.Path)
+	case s.Type == "parquet" && err != nil:
+		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
+	case s.Type != "parquet" && err == nil && info.IsDir():
+		return fmt.Errorf("source %q: %s: this is a directory; name one file", s.Name, s.Path)
+	}
+	return nil
+}
+
 // wholeFile makes DuckDB choose column types from all rows. By default it reads
 // the first 20480, and then changes later values that do not fit, without an
 // error: 1.5 becomes 2 among whole numbers, and a date loses its time.
@@ -49,9 +81,8 @@ const wholeFile = ", sample_size = -1"
 const startOfFile = ", sample_size = 20480"
 
 func registerFile(eng *engine.Engine, s config.Source, fn string) error {
-	info, err := os.Stat(s.Path)
-	if os.IsNotExist(err) {
-		return fmt.Errorf("source %q: file not found: %s", s.Name, s.Path)
+	if err := checkPath(s); err != nil {
+		return err
 	}
 	// The path is quoted as a literal so spaces / quotes in the path are safe.
 	path := sqlutil.QuoteLiteral(escapeGlob(s.Path))
@@ -61,12 +92,11 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 			return fmt.Errorf("source %q: option %q is not supported for %s", s.Name, key, s.Type)
 		}
 	}
-	switch {
-	case s.Type != "parquet" && err == nil && info.IsDir():
-		err = errors.New("this is a directory; name one file")
-	case s.Type == "csv":
+	info, err := os.Stat(s.Path)
+	switch s.Type {
+	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
-	case s.Type == "json":
+	case "json":
 		err = checkJSON(s.Path)
 		args += wholeFile
 	}
@@ -76,7 +106,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
-	if s.Type == "json" && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
+	if s.Type == "json" && info != nil && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
 		if err := fixJSONTypes(eng, s.Name, path); err != nil {
 			return fmt.Errorf("source %q: %w", s.Name, err)
 		}
@@ -635,12 +665,9 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	if s.Table == "" {
 		return fmt.Errorf("source %q: postgres requires a 'table' field", s.Name)
 	}
-	dsn, err := secret.Expand(s.DSN) // allow dsn: ${CRM_DSN}
+	dsn, err := expandDSN(s)
 	if err != nil {
-		if bareDollar.MatchString(s.DSN) { // err may name part of a password like pa$word
-			err = errors.New("the dsn has a '$' outside ${VAR}, or an unset variable; put the whole dsn in one variable")
-		}
-		return fmt.Errorf("source %q: %w", s.Name, err)
+		return err
 	}
 	conn, passwords, err := splitDSN(dsn)
 	if err != nil {
@@ -723,6 +750,18 @@ func readLargeRanges(eng *engine.Engine, enums, catalog, schema, table string) (
 		_ = eng.Exec("ROLLBACK")
 	}
 	return casts, err
+}
+
+// expandDSN allows dsn: ${CRM_DSN}.
+func expandDSN(s config.Source) (string, error) {
+	dsn, err := secret.Expand(s.DSN)
+	if err != nil {
+		if bareDollar.MatchString(s.DSN) { // err may name part of a password like pa$word
+			err = errors.New("the dsn has a '$' outside ${VAR}, or an unset variable; put the whole dsn in one variable")
+		}
+		return "", fmt.Errorf("source %q: %w", s.Name, err)
+	}
+	return dsn, nil
 }
 
 const quoteHint = "quote a password that has spaces, or percent-encode it in a postgresql:// dsn"

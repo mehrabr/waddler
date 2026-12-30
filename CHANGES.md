@@ -252,3 +252,20 @@ Some of these pipelines ran before but lost rows without saying so.
   `WHERE id IN (SELECT ...)`. `UNION`, `WITH` and `FROM (SELECT ...)` are fine.
   The same goes for `ORDER BY` with a `LIMIT` and `OFFSET` that add up to more than
   5000 or are not plain numbers. For these DuckDB needs to know the number of rows.
+
+---
+
+# Simple mistakes are reported first
+
+- **Some runs that cannot succeed now fail before they read any data**: when a
+  source file is missing, an environment variable for a DSN or token is not set,
+  the output path is a directory, or a parent folder of the output is a file.
+  Before, the sources above the mistake were read first, and an output problem
+  came after the transform and the checks.
+- **These must now be right when the run starts.** Before, a run succeeded if a
+  later source file appeared (or replaced a directory of that name), or a problem
+  with the output path was fixed, while the sources above it were read. That run
+  now fails.
+- A read-only output folder is still reported at the end.
+- If several things are wrong, a different one may be reported first.
+- An output path that is a directory has a clearer message.
