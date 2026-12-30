@@ -3,6 +3,8 @@ package engine
 import (
 	"database/sql"
 	"fmt"
+	"log/slog"
+	"os"
 
 	_ "github.com/duckdb/duckdb-go/v2"
 
@@ -12,6 +14,7 @@ import (
 
 type Engine struct {
 	db                 *sql.DB
+	spill              string // folder
 	refresh, unchanged []func() error
 }
 
@@ -25,7 +28,12 @@ func New() (*Engine, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("engine: connect to duckdb: %w", err)
 	}
-	return &Engine{db: db}, nil
+	e := &Engine{db: db, spill: newSpillFolder()}
+	if err := e.Exec("SET temp_directory = " + sqlutil.QuoteLiteral(e.spill)); err != nil {
+		_ = e.Close()
+		return nil, fmt.Errorf("engine: set temp_directory: %w", err)
+	}
+	return e, nil
 }
 
 // Exec runs a statement. It deliberately does NOT include the SQL text in the
@@ -137,4 +145,12 @@ func (e *Engine) ExportCSV(selectSQL, outputPath, compression string) error {
 	))
 }
 
-func (e *Engine) Close() error { return e.db.Close() }
+// Close ends DuckDB and removes the data it moved to disk.
+func (e *Engine) Close() error {
+	err := e.db.Close()
+	if err := os.RemoveAll(e.spill); err != nil {
+		slog.Warn("could not remove the folder for data that did not fit in memory", "path", e.spill, "err", err)
+	}
+	spillFolders.Delete(e.spill)
+	return err
+}
