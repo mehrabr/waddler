@@ -107,6 +107,19 @@ output:
 	}
 }
 
+// DuckDB ignores case in names, so the second source would replace the first.
+func TestLoad_SourceNamesThatDifferInCase(t *testing.T) {
+	_, err := config.Load(writeTmp(t, `
+name: case
+sources: [{name: a, type: csv, path: a.csv}, {name: b, type: csv, path: b.csv}, {name: A, type: csv, path: c.csv}]
+transform: SELECT * FROM a
+output: {type: csv, path: out.csv}
+`))
+	if err == nil || !strings.Contains(err.Error(), `"a" and "A" differ only in case`) {
+		t.Errorf("error = %v, want one that names both sources", err)
+	}
+}
+
 func TestLoad_InvalidSourceName(t *testing.T) {
 	path := writeTmp(t, `
 name: badname

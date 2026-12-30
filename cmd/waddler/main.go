@@ -26,10 +26,12 @@ func main() {
 		Use:     "waddler",
 		Short:   "Run a DuckDB pipeline from one YAML file",
 		Version: version,
+		// Cobra prints an error once, and after it how to use the command. By now the
+		// command line is right, so the second part would only hide the error.
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) { cmd.SilenceUsage = true },
 	}
 	root.AddCommand(cmdRun(), cmdValidate(), cmdServe(), cmdSources())
 	if err := root.Execute(); err != nil {
-		slog.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
@@ -80,8 +82,7 @@ func cmdValidate() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if _, err := config.Load(args[0]); err != nil {
-				fmt.Printf("❌ %v\n", err)
-				os.Exit(1)
+				return fmt.Errorf("❌ %w", err)
 			}
 			fmt.Println("✅ pipeline config is valid")
 			return nil

@@ -38,7 +38,7 @@ func Run(p *config.Pipeline) (*Result, error) {
 	// Report simple mistakes before the slow part. Register and Write find them too.
 	for _, s := range p.Sources {
 		if err := source.Check(s); err != nil {
-			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
+			return nil, fmt.Errorf("runner: %w", err)
 		}
 	}
 	if err := loader.Check(p.Output); err != nil {
@@ -62,7 +62,7 @@ func Run(p *config.Pipeline) (*Result, error) {
 		log.Info("registering source", "name", s.Name, "type", s.Type)
 		s.ReadsAll = p.ReadsAll()
 		if err := source.Register(eng, s); err != nil {
-			return nil, fmt.Errorf("runner: source %q: %w", s.Name, err)
+			return nil, fmt.Errorf("runner: %w", err)
 		}
 	}
 
@@ -115,20 +115,25 @@ func Run(p *config.Pipeline) (*Result, error) {
 
 func runAssertions(eng *engine.Engine, p *config.Pipeline) error {
 	var errs []string
-	for _, a := range p.Validate {
+	for i, a := range p.Validate {
+		rule := fmt.Sprintf("%q", a.Name)
+		if a.Name == "" {
+			rule = fmt.Sprintf("rule #%d", i+1)
+		}
 		q := strings.ReplaceAll(a.SQL, "{transform}", resultSQL)
 		n, err := eng.ScalarInt64(q)
 		if err != nil {
-			return fmt.Errorf("assertion %q: %w", a.Name, err)
+			errs = append(errs, fmt.Sprintf("  ✗ %s: %v", rule, err))
+			continue
 		}
 		if a.Expect != nil && n != *a.Expect {
-			errs = append(errs, fmt.Sprintf("  ✗ %q: expected %d, got %d", a.Name, *a.Expect, n))
+			errs = append(errs, fmt.Sprintf("  ✗ %s: expected %d, got %d", rule, *a.Expect, n))
 		}
 		if a.ExpectMin != nil && n < *a.ExpectMin {
-			errs = append(errs, fmt.Sprintf("  ✗ %q: expected >= %d, got %d", a.Name, *a.ExpectMin, n))
+			errs = append(errs, fmt.Sprintf("  ✗ %s: expected >= %d, got %d", rule, *a.ExpectMin, n))
 		}
 		if a.ExpectMax != nil && n > *a.ExpectMax {
-			errs = append(errs, fmt.Sprintf("  ✗ %q: expected <= %d, got %d", a.Name, *a.ExpectMax, n))
+			errs = append(errs, fmt.Sprintf("  ✗ %s: expected <= %d, got %d", rule, *a.ExpectMax, n))
 		}
 	}
 	if len(errs) > 0 {

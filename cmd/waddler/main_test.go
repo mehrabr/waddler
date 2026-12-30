@@ -242,6 +242,11 @@ func TestRun_FailureLeavesNoOutput(t *testing.T) {
 			[]string{"transform error", "no_such_column"}},
 		{"bad SQL in a rule", pipeline{extra: rules("  - {name: typo, sql: SELECT no_such_column, expect: 1}")},
 			[]string{"validation failed", `"typo"`, "no_such_column"}},
+		{"bad SQL does not hide other rules", pipeline{extra: rules(rowCount("expect: 2"),
+			"  - {name: typo, sql: SELECT no_such_column, expect: 1}", zeroTotals("expect: 0"))},
+			[]string{`"row count": expected 2, got 3`, `"typo": `, "no_such_column", `"zero totals": expected 0, got 1`}},
+		{"rules without a name", pipeline{extra: rules("  - {sql: SELECT no_such_column, expect: 1}", "  - {sql: SELECT 1, expect: 2}")},
+			[]string{"✗ rule #1: ", "no_such_column", "✗ rule #2: expected 2, got 1"}},
 		{"missing source file", pipeline{donations: missingCSV},
 			[]string{`source "donations"`, "file not found: " + missingCSV}},
 		{"broken config", pipeline{transform: " "},
@@ -308,11 +313,43 @@ func TestValidate_BrokenPipeline(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := waddler(t, "validate", tt.file)
 			r.wantExit(t, 1)
-			// Either stream: validate reports problems on stdout, unlike run.
-			output := r.stdout + r.stderr
-			wantContains(t, "output", output, tt.want)
-			if strings.Contains(output, "config is valid") {
-				t.Errorf("broken pipeline reported as valid:\n%s", output)
+			wantContains(t, "stderr", r.stderr, tt.want)
+			if r.stdout != "" {
+				t.Errorf("broken pipeline wrote to stdout: %q", r.stdout)
+			}
+		})
+	}
+}
+
+// An error is one line on stderr after the log. How to use a command is shown only if
+// the command line is wrong.
+func TestErrorIsPrintedOnce(t *testing.T) {
+	missing, _ := pipeline{donations: "absent.csv"}.write(t)
+	noTransform, _ := pipeline{transform: " "}.write(t)
+	const noTransformError = `pipeline "donor-totals" has no transform SQL`
+	const usage = "Usage:\n  waddler run [pipeline.yml]"
+	for _, tt := range []struct {
+		name        string
+		args        []string
+		want, usage string
+	}{
+		{"source", []string{"run", missing}, `❌ pipeline failed: runner: source "donations": file not found: absent.csv`, ""},
+		{"run", []string{"run", noTransform}, "❌ " + noTransformError, ""},
+		{"validate", []string{"validate", noTransform}, "❌ " + noTransformError, ""},
+		{"serve", []string{"serve", noTransform}, noTransformError, ""},
+		{"no argument", []string{"run"}, "accepts 1 arg(s), received 0", usage},
+		{"unknown flag", []string{"run", "--fast", missing}, "unknown flag: --fast", usage},
+		{"unknown command", []string{"fly"}, `unknown command "fly" for "waddler"`, "Run 'waddler --help' for usage."},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := waddler(t, tt.args...)
+			r.wantExit(t, 1)
+			_, after, found := strings.Cut(r.stderr, "Error: "+tt.want+"\n")
+			if !found || strings.Count(r.stderr, tt.want) != 1 || r.stdout != "" {
+				t.Errorf("want %q once, on stderr\nstdout:\n%s\nstderr:\n%s", tt.want, r.stdout, r.stderr)
+			}
+			if !strings.HasPrefix(after, tt.usage) || tt.usage == "" && after != "" {
+				t.Errorf("after the error: %q, want %q", after, tt.usage)
 			}
 		})
 	}

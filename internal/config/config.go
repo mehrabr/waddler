@@ -141,7 +141,7 @@ func validate(p *Pipeline) error {
 		return fmt.Errorf("pipeline %q has no transform SQL", p.Name)
 	}
 
-	seen := make(map[string]bool)
+	seen := make(map[string]string)
 	for i, s := range p.Sources {
 		if s.Name == "" {
 			return fmt.Errorf("source #%d is missing a 'name'", i+1)
@@ -149,10 +149,12 @@ func validate(p *Pipeline) error {
 		if !sqlutil.IsSimpleIdent(s.Name) {
 			return fmt.Errorf("source name %q must be a valid identifier (letters, digits, underscores; not starting with a digit) so you can reference it in transform SQL", s.Name)
 		}
-		if seen[s.Name] {
+		if other, ok := seen[strings.ToLower(s.Name)]; ok && other != s.Name {
+			return fmt.Errorf("source names %q and %q differ only in case, which SQL ignores — each source name must be unique", other, s.Name)
+		} else if ok {
 			return fmt.Errorf("duplicate source name %q — each source name must be unique", s.Name)
 		}
-		seen[s.Name] = true
+		seen[strings.ToLower(s.Name)] = s.Name
 
 		if !validSourceTypes[s.Type] {
 			return fmt.Errorf("source %q has unknown type %q (valid: csv, json, parquet, postgres, motherduck)", s.Name, s.Type)
