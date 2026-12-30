@@ -336,3 +336,22 @@ Some of these pipelines ran before but lost rows without saying so.
 - **waddler no longer uses or cleans `.tmp`.** Delete one that an earlier version
   left. If `.tmp` was a link to a larger disk, start waddler in a directory on that
   disk instead.
+
+---
+
+# Dates such as 01/02/2024 in CSV files
+
+- **waddler now warns when DuckDB had to guess the order of day and month.** It reads
+  `01/02/2024` as 1 February if no day in the file is above 12, and as 2 January once
+  the file also has `01/13/2024` near its start. So a daily export could change its meaning from one
+  day to the next. `01/02/24` is read as 24 February 2001. The warning comes once per
+  source, only if every value fits another order too and would give another date.
+  It lists each order that fits as a line to copy into `options`.
+- **New CSV options `dateformat` and `timestampformat` state the format**, such as
+  `"%m/%d/%Y"`. A format without a day, month or year, such as `MM/DD/YYYY`, is refused.
+  waddler warns if no column was read with a stated format.
+- Without the options every value and type is as before. A file whose dates fit more
+  than one order is read once more for each other order, to check all its rows, and
+  again if its timestamps do too. Other files take no longer.
+- JSON files have no such warning or option. There DuckDB reads `01-02-2024` as
+  1 February even in a column that also has `01-13-2024`, which it reads as 13 January.

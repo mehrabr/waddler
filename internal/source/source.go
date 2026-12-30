@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"regexp"
@@ -175,13 +176,42 @@ var (
 const csvHint = "fix stray quotes and rows with more or fewer columns than the others, or describe the file under options: " +
 	`skip (number of lines above the header), comment (such as "#"), delim (such as ";")`
 
+// dateParts are what a stated format must have, or for a date must not have.
+var dateParts = []*regexp.Regexp{regexp.MustCompile(`%-?d`), regexp.MustCompile(`%(-?m|b|B)`), regexp.MustCompile(`%(-?y|Y)`)}
+var timePart = regexp.MustCompile(`%-?[HIMSpfgnzZ]`)
+
+// checkFormat returns the read_csv argument for the option dateformat or timestampformat.
+// It refuses MM/DD/YYYY, which DuckDB takes as plain text, and a date format with a
+// time, which DuckDB would read and drop.
+func checkFormat(eng *engine.Engine, key, format string) (string, error) {
+	codes := strings.ReplaceAll(format, "%%", "")
+	valid := timePart.MatchString(codes) == (key == "timestampformat")
+	for _, part := range dateParts {
+		valid = valid && part.MatchString(codes)
+	}
+	quoted := sqlutil.QuoteLiteral(format)
+	if valid { // DuckDB fails on an unknown code
+		_, err := eng.ScalarInt64("SELECT count(try_strptime('', " + quoted + "))")
+		valid = err == nil
+	}
+	if !valid {
+		example := "%m/%d/%Y"
+		if key == "timestampformat" {
+			example += " %H:%M:%S"
+		}
+		return "", fmt.Errorf("option %s must have a day, month and year, %s, such as %q, not %q", key,
+			map[string]string{"dateformat": "and no time", "timestampformat": "and a time"}[key], example, format)
+	}
+	return ", " + key + " = " + quoted, nil
+}
+
 // checkCSV returns the read_csv arguments for path. Left to itself, DuckDB
 // does not fail on uneven rows: it skips lines until the rest is even, or reads
 // each line as one column. So skip and comment are always set here, and a file
 // that loads as one column must not have a delimiter outside quotes. The quote is
 // set too: DuckDB may take apostrophes for quotes and join rows between them.
 func checkCSV(eng *engine.Engine, file, path string, options map[string]string) (string, error) {
-	skip, comment, delims, delimArg := 0, "", []string{",", ";", "|", "\t"}, ""
+	skip, comment, delims, delimArg, formats := 0, "", []string{",", ";", "|", "\t"}, "", ""
 	for key, value := range options {
 		switch key {
 		case "skip":
@@ -203,8 +233,14 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 				return "", fmt.Errorf(`option delim must be one character or \t, not %q`, value)
 			}
 			delims, delimArg = []string{value}, ", delim = "+sqlutil.QuoteLiteral(value)
+		case "dateformat", "timestampformat":
+			arg, err := checkFormat(eng, key, value)
+			if err != nil {
+				return "", err
+			}
+			formats += arg
 		default:
-			return "", fmt.Errorf("unknown csv option %q (valid: skip, comment, delim)", key)
+			return "", fmt.Errorf("unknown csv option %q (valid: skip, comment, delim, dateformat, timestampformat)", key)
 		}
 	}
 
@@ -232,7 +268,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		return "", errEmpty
 	}
 	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, commentArg)
-	args := fixed + delimArg
+	args := fixed + delimArg + formats
 	if escapeIsUnused(file) {
 		args += ", escape = ''"
 	}
@@ -248,7 +284,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	}
 	if len(found.columns) == 1 {
 		detected := ", escape = " + sqlutil.QuoteLiteral(found.escape)
-		args = fixed + delimArg
+		args = fixed + delimArg + formats
 		if found.newLine == `\r\n` {
 			detected += `, new_line = '\r\n'`
 		}
@@ -273,7 +309,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 			return "", csvError(err)
 		}
 	} else {
-		args = fixed + ", delim = " + sqlutil.QuoteLiteral(found.delim)
+		args = fixed + ", delim = " + sqlutil.QuoteLiteral(found.delim) + formats
 	}
 	// The sniffer reads only the start of the file. Counting checks every row.
 	rows, plain := countPlain(eng, fixed, found)
@@ -285,11 +321,13 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	if oneThread && !quotesClose(eng, found.asText().read(fixed), rows) {
 		return "", csvError(fmt.Errorf("a quote in row %d does not close", rows+1))
 	}
-	if plain != nil && !slices.Contains(plain, false) {
-		return found.read(fixed), nil
+	if plain == nil || slices.Contains(plain, false) {
+		if err := csvTypes(eng, fixed, args, rows, plain, options["timestampformat"] != "", &found); err != nil {
+			return "", csvError(err)
+		}
 	}
-	if err := csvTypes(eng, fixed, args, rows, plain, &found); err != nil {
-		return "", csvError(err)
+	if rows > 0 {
+		warnDates(eng, file, fixed, found, options)
 	}
 	return found.read(fixed), nil
 }
@@ -405,8 +443,9 @@ const sampleRows = 20_000
 
 // csvTypes sets the column types in found, chosen from the whole file. The
 // delimiter and header stay as DuckDB finds them in the start of the file,
-// because that is how the rows were checked. plain is from countPlain.
-func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, found *csvFormat) error {
+// because that is how the rows were checked. plain is from countPlain, and stated
+// says that the pipeline gives the timestamp format.
+func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, stated bool, found *csvFormat) error {
 	sampled := found.columns
 	if rows > sampleRows { // otherwise the sniffer has seen every row
 		whole, err := sniffCSV(eng, args+wholeFile)
@@ -419,6 +458,9 @@ func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, 
 			return err
 		}
 		found.columns, found.dates = whole.columns, whole.dates
+	}
+	if stated { // a value with a zone that is not in the format does not fit it
+		return nil
 	}
 	// DuckDB can choose TIMESTAMP although a late value has a time zone, and drop the zone.
 	asText := *found
@@ -454,6 +496,63 @@ func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, 
 		}
 	}
 	return nil
+}
+
+// warnDates logs a warning if no column was read with a stated format, or if DuckDB had
+// to guess the order of day and month, or of day and a year of two digits: every value
+// of the file also fits another order, and would give another date. DuckDB then reads
+// 01/02/2024 as 1 February, and as 2 January once the file also has 01/13/2024. A file
+// that settles the order nearly always does so in its first rows, and the queries stop
+// at the first row they find.
+func warnDates(eng *engine.Engine, file, fixed string, found csvFormat, options map[string]string) {
+	var guessed []any // for the log; each to_keep and to_change is a line of YAML
+	for _, kind := range [][2]string{{"DATE", "dateformat"}, {"TIMESTAMP", "timestampformat"}} {
+		var names []string
+		for _, c := range found.columns {
+			if c.Type == kind[0] {
+				names = append(names, sqlutil.QuoteIdent(c.Name))
+			}
+		}
+		if stated := options[kind[1]]; stated != "" && len(names) == 0 {
+			slog.Warn("no column was read with the format stated under options; check it against the file", "file", file, kind[1], stated)
+		}
+		_, format, _ := strings.Cut(found.dates, ", "+kind[1]+" = '")
+		format, _, _ = strings.Cut(format, "'")
+		if options[kind[1]] != "" || len(names) == 0 || len(format) < 8 || format[:2] == "%Y" {
+			continue
+		}
+		sep, year, time := format[2:3], "%Y", format[8:]
+		orders := []string{"%d" + sep + "%m" + sep + "%Y", "%m" + sep + "%d" + sep + "%Y"}
+		if strings.Contains(format, "%y") { // then the year can be first too
+			year = "%y"
+			orders = append(orders, "%Y"+sep+"%m"+sep+"%d")
+		}
+		anyRow := func(test, other string) bool {
+			tests := make([]string, len(names))
+			for i, name := range names {
+				tests[i] = fmt.Sprintf(test, name, sqlutil.QuoteLiteral(other), sqlutil.QuoteLiteral(format))
+			}
+			n, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM read_csv(" + found.asText().read(fixed) + ") WHERE " +
+				strings.Join(tests, " OR ") + " LIMIT 1)")
+			return err == nil && n > 0
+		}
+		var others []any
+		for _, order := range orders {
+			other := strings.Replace(order, "%Y", year, 1) + time
+			if other != format && !anyRow("%[1]s <> '' AND try_strptime(%[1]s, %[2]s) IS NULL", other) &&
+				anyRow("try_strptime(%[1]s, %[2]s) <> try_strptime(%[1]s, %[3]s)", other) {
+				others = append(others, "to_change", kind[1]+": '"+other+"'")
+			}
+		}
+		if len(others) > 0 {
+			guessed = append(guessed, "read", strings.Join(names, ", ")+" as "+format, "to_keep", kind[1]+": '"+format+"'")
+			guessed = append(guessed, others...)
+		}
+	}
+	if len(guessed) > 0 {
+		slog.Warn("the dates in this file fit more than one order of day, month and year, so the order is a guess that can change with the next file; state it under options",
+			append([]any{"file", file}, guessed...)...)
+	}
 }
 
 // Watch is called before Register. The check it returns is for after the last read
