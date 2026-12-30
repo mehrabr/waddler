@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/robfig/cron/v3"
 	"github.com/spf13/cobra"
@@ -78,11 +80,11 @@ func cmdServe() *cobra.Command {
 				return fmt.Errorf("no 'schedule' field in pipeline — add e.g. schedule: \"0 6 * * *\"")
 			}
 			c := cron.New()
-			if _, err := c.AddFunc(p.Schedule, func() {
+			if _, err := c.AddFunc(p.Schedule, oneAtATime(func() {
 				if _, err := runner.Run(p); err != nil {
 					slog.Error("pipeline failed", "err", err)
 				}
-			}); err != nil {
+			})); err != nil {
 				return fmt.Errorf("invalid cron expression %q: %w", p.Schedule, err)
 			}
 			c.Start()
@@ -90,6 +92,30 @@ func cmdServe() *cobra.Command {
 			fmt.Printf("⏰ Scheduler running — %s on %q. Press Ctrl+C to stop.\n", p.Name, p.Schedule)
 			select {}
 		},
+	}
+}
+
+// oneAtATime returns run without overlap: a call made while an earlier one is
+// still going only logs. Two runs at once would share memory and the output file.
+func oneAtATime(run func()) func() {
+	var mu sync.Mutex
+	var started time.Time // zero when nothing is running
+	return func() {
+		mu.Lock()
+		if !started.IsZero() {
+			slog.Warn("skipped this scheduled run: the previous run is still going",
+				"running_for", time.Since(started).Round(time.Second))
+			mu.Unlock()
+			return
+		}
+		started = time.Now()
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			started = time.Time{}
+			mu.Unlock()
+		}()
+		run()
 	}
 }
 
