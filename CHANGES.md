@@ -189,3 +189,20 @@ Some of these pipelines ran before but lost rows without saying so.
 - **The roadmap is gone**, because it was a plan to extend the hub.
 - MotherDuck appends no longer retry when several clients create the same table
   at once. That was added for the hub.
+
+---
+
+# JSON types are detected once per run
+
+- **DuckDB reads a JSON file once to detect its types**, not again each time the
+  transform uses the source. The types and values are the same as before.
+- These files are still read each time: up to 32 MB; `.gz` and `.zst`;
+  listed after a Postgres or MotherDuck source; rows that are not objects; dates
+  inside another object or list, or not written as `2024-01-31` or
+  `2024-01-31 10:30:00`; keys that differ only in case, or are empty; and files
+  that start with rows much shorter or longer than the rest.
+- **What can change, for files over 32 MB only:** the order of rows after a join or
+  `GROUP BY` without `ORDER BY`, results that depend on that order such as
+  `list()` or `first()`, and the last digits of a sum or average of decimals.
+  DuckDB's estimate of the number of rows is now closer, so it can plan the work
+  differently.

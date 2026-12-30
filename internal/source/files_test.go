@@ -250,6 +250,180 @@ func TestJSON_Loads(t *testing.T) {
 	}
 }
 
+// fixAllJSON makes waddler treat every JSON file in this test as a large one.
+func fixAllJSON(t *testing.T) {
+	size := *source.LargeJSON
+	*source.LargeJSON = 0
+	t.Cleanup(func() { *source.LargeJSON = size })
+}
+
+// registerJSON registers content as a source and returns the path of its file.
+func registerJSON(t *testing.T, eng *engine.Engine, name, file, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), file)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Register(eng, config.Source{Name: name, Type: "json", Path: path}); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// DuckDB reads the whole file to detect the types. It must not do that again each
+// time the transform uses the source, so the types stay when the file changes.
+func TestJSON_TypesAreDetectedOnce(t *testing.T) {
+	fixAllJSON(t)
+	eng := newEngine(t)
+	path := registerJSON(t, eng, "src", "in.json", `{"v":1.5,"d":"2024-01-02","t":"2024-01-02T10:30:00Z","n":{"x":[1.5]}}`+"\n")
+	if err := os.WriteFile(path, []byte(`{"v":2,"d":"2025-01-02","t":"2025-01-02T10:30:00Z","n":{"x":[2]}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ScalarString("SELECT concat_ws(' / ', typeof(v), v, d, t, typeof(n), n) FROM src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "DOUBLE / 2.0 / 2025-01-02 / 2025-01-02 10:30:00 / STRUCT(x DOUBLE[]) / {'x': [2.0]}"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// Without an estimate from the file, DuckDB takes every JSON file for 42 rows, and
+// can choose a slow join. It also reads a small file on several threads, out of order.
+func TestJSON_RowsAreEstimated(t *testing.T) {
+	fixAllJSON(t)
+	eng := newEngine(t)
+	registerJSON(t, eng, "src", "in.json", strings.Repeat("{\"a\":1,\"b\":2}\n", 1000))
+	var key, plan string
+	if err := eng.QueryRow("EXPLAIN SELECT a FROM src", &key, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "~1,000 rows") {
+		t.Errorf("the plan does not expect 1,000 rows:\n%s", plan)
+	}
+}
+
+// Written-out types would change these values or lose them, without an error.
+func TestJSON_ValuesThatNeedDetection(t *testing.T) {
+	fixAllJSON(t)
+	for name, c := range map[string]struct{ content, want string }{
+		"time zone":            {`{"t":"2024-01-01T10:00:00+05:00"}`, "t: 2024-01-01 05:00:00"},
+		"late time zone":       {strings.Repeat(`{"t":"2024-01-01T10:00:00Z"}`+"\n", 2) + `{"t":"2024-01-01T10:00:00+05:00"}`, "t: 2024-01-01 10:00:00 / 2024-01-01 10:00:00 / 2024-01-01 05:00:00"},
+		"two-digit year":       {`{"d":"24-01-31"}`, "d: 2024-01-31"},
+		"day first":            {`{"d":"31-01-2024"}`, "d: 2024-01-31"},
+		"date in an object":    {`{"o":{"d":"24-01-31"}}`, "o: {'d': 2024-01-31}"},
+		"times in a list":      {`{"l":["2024-01-01T10:00:00+05:00"]}`, "l: ['2024-01-01 05:00:00']"},
+		"names equal but case": {`{"a":1,"A":2}`, "a,A_1: 1,2"},
+		"names alike, 2 rows":  {`{"a":1}` + "\n" + `{"A":2}`, "a,A_1: 1,NULL / NULL,2"},
+		"name taken":           {`{"a":1,"a_1":2,"A":3}`, "a,a_1,A_1_1: 1,2,3"},
+		"no name":              {`{"b":1,"":2}`, "b,C1: 1,2"},
+		"no name in an object": {`{"o":{"":1}}`, "o: (1)"},
+		"not objects":          {"1\n2\n", "json: 1 / 2"},
+		"objects and numbers":  {`{"a":1}` + "\n2\n", `json: {"a":1} / 2`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := readFile(t, "json", "in.json", c.content, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// The types come from a list of the tables in every attached database: with a remote
+// one that can be slow or fail. DuckDB expects a wrong number of rows in a packed
+// file, and in one that starts with short or long rows.
+func TestJSON_ViewsThatStay(t *testing.T) {
+	short, long := strings.Repeat("{\"a\":1}\n", 3000), strings.Repeat("{"+strings.Repeat(" ", 100)+"\"a\":1}\n", 3000)
+	for name, c := range map[string]struct {
+		file, content, setup string
+		stays                bool
+	}{
+		"plain":             {"in.json", short, "SELECT 1", false},
+		"long rows first":   {"in.json", long + short, "SELECT 1", true},
+		"short rows first":  {"in.json", short + long, "SELECT 1", true},
+		"attached database": {"in.json", short, "ATTACH ':memory:' AS other", true},
+		"gzip":              {"in.json.gz", zipped(t, short), "SELECT 1", true},
+		"zstd":              {"in.json.zst", zstdPacked(t, short), "SELECT 1", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixAllJSON(t)
+			eng := newEngine(t)
+			if err := eng.Exec(c.setup); err != nil {
+				t.Fatal(err)
+			}
+			registerJSON(t, eng, "src", c.file, c.content)
+			if stays := !viewHasTypes(t, eng); stays != c.stays {
+				t.Errorf("the view stays: %v, want %v", stays, c.stays)
+			}
+		})
+	}
+	t.Run("32 MB", func(t *testing.T) {
+		for size, want := range map[int]bool{32 << 20: false, 32<<20 + 32: true} {
+			eng := newEngine(t)
+			registerJSON(t, eng, "src", "in.json", strings.Repeat("{\"a\":\"01234567890123456789012\"}\n", size/32))
+			if got := viewHasTypes(t, eng); got != want {
+				t.Errorf("%d bytes: the view has types: %v, want %v", size, got, want)
+			}
+		}
+	})
+}
+
+func viewHasTypes(t *testing.T, eng *engine.Engine) bool {
+	t.Helper()
+	view, err := eng.ScalarString("SELECT sql FROM duckdb_views() WHERE view_name = 'src'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Contains(view, "columns")
+}
+
+// Joined rows come in the order of the source that DuckDB expects to be larger.
+// Here a starts with short rows, which must not make it look larger than b.
+func TestJSON_JoinedRowsKeepTheirOrder(t *testing.T) {
+	fixAllJSON(t)
+	eng := newEngine(t)
+	var a, b strings.Builder
+	for i := range 20_000 {
+		note := ""
+		if i > 3000 {
+			note = strings.Repeat("x", 100)
+		}
+		fmt.Fprintf(&a, "{\"id\":%d,\"note\":\"%s\"}\n", i, note)
+	}
+	for i := range 25_000 {
+		fmt.Fprintf(&b, "{\"id\":%d}\n", 24_999-i)
+	}
+	registerJSON(t, eng, "a", "a.json", a.String())
+	registerJSON(t, eng, "b", "b.json", b.String())
+	got, err := eng.ScalarString("SELECT string_agg(id, ' ') FROM (SELECT id FROM a JOIN b USING (id) LIMIT 3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "19999 19998 19997"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// DuckDB has views of its own with these names.
+func TestJSON_NamedLikeASystemView(t *testing.T) {
+	fixAllJSON(t)
+	for _, name := range []string{"sqlite_master", "duckdb_columns", "duckdb_views", "pragma_database_list"} {
+		eng := newEngine(t)
+		registerJSON(t, eng, name, "in.json", `{"a":1,"b":"x"}`+"\n")
+		got, err := eng.ScalarString("SELECT string_agg(column_name, ',') FROM (DESCRIBE main." + name + ")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != "a,b" {
+			t.Errorf("%s has the columns %q, want a,b", name, got)
+		}
+	}
+}
+
 func TestFile_Directory(t *testing.T) {
 	for _, kind := range []string{"csv", "json"} {
 		_, err := readPath(t, kind, t.TempDir(), nil)
