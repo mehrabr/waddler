@@ -230,3 +230,25 @@ Some of these pipelines ran before but lost rows without saying so.
     that cannot read `pg_settings`
 - Without an `ORDER BY`, rows from a large table may come in a different order
   than before. That order was never guaranteed.
+
+---
+
+# JSON types are detected once per run
+
+- **DuckDB reads a JSON file over 32 MB once to detect its types**, not again each
+  time the transform uses the source.
+- **Results stay the same.** Values, types, the order of rows and the last digits of
+  a sum come out as before. DuckDB never fixed the order of rows without `ORDER BY`
+  when it uses several threads, and still does not.
+  Where rows tie in `ORDER BY ... LIMIT`, a run can occasionally keep different tied
+  rows.
+- These files are still read each time: up to 32 MB; `.gz` and `.zst`; listed after
+  a Postgres or MotherDuck source; without a line break after the last row, unless
+  the file is an array; rows that are not objects; dates inside another object or
+  list, or not written as `2024-01-31` or `2024-01-31 10:30:00`; and keys that
+  differ only in case, or are empty.
+- So is every JSON file if the transform or a check has a join, `EXCEPT`,
+  `INTERSECT`, a sample, or a subquery inside an expression, such as
+  `WHERE id IN (SELECT ...)`. `UNION`, `WITH` and `FROM (SELECT ...)` are fine.
+  The same goes for `ORDER BY` with a `LIMIT` and `OFFSET` that add up to more than
+  5000 or are not plain numbers. For these DuckDB needs to know the number of rows.

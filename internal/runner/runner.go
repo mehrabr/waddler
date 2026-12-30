@@ -42,8 +42,13 @@ func Run(p *config.Pipeline) (*Result, error) {
 	defer eng.Close()
 
 	var checks []func() error
+	statements := []string{p.Transform}
+	for _, a := range p.Validate {
+		statements = append(statements, strings.ReplaceAll(a.SQL, "{transform}", resultSQL))
+	}
 	for _, s := range p.Sources {
 		checks = append(checks, source.Watch(s))
+		s.SQL = statements
 		log.Info("registering source", "name", s.Name, "type", s.Type)
 		s.ReadsAll = p.ReadsAll()
 		if err := source.Register(eng, s); err != nil {

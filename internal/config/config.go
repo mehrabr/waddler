@@ -31,7 +31,8 @@ type Source struct {
 	Token    string            `yaml:"token"`    // motherduck — must use ${VAR}
 	Options  map[string]string `yaml:"options"`  // e.g. postgres schema
 
-	ReadsAll bool `yaml:"-"` // Pipeline.ReadsAll, for the postgres source
+	ReadsAll bool     `yaml:"-"` // Pipeline.ReadsAll, for the postgres source
+	SQL      []string `yaml:"-"` // the statements that read the source, for json
 }
 
 type Output struct {
