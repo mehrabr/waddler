@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/mehrabr/waddler/internal/config"
@@ -462,6 +464,58 @@ func TestJSON_LargeFileIsSplitAsBefore(t *testing.T) {
 			t.Errorf("pieces start at %s, before at %s", now, old)
 		}
 	}
+}
+
+// The size and the time of a changed file can be the same as before.
+func TestJSON_NoticesAChangedFile(t *testing.T) {
+	fixAllJSON(t)
+	rows := strings.Repeat("{\"a\":  0}\n", 10_000) // more than the 64 KB that are compared
+	const whole, half = "{\"a\":100}\n", "{\"a\":2.5}\n"
+	before := whole + rows
+	late := before[:len(before)-len(half)] + half // the same size
+	for name, c := range map[string]struct {
+		change func(path string) error
+		want   string
+	}{
+		"nothing": {func(string) error { return nil }, "BIGINT 100"},
+		"time": {func(path string) error {
+			return errors.Join(os.WriteFile(path, []byte(late), 0o644), os.Chtimes(path, time.Time{}, time.Unix(1, 0)))
+		}, "DOUBLE 102.5"},
+		"size, not time": {func(path string) error { return writeWithTime(path, before+half, path) }, "DOUBLE 102.5"},
+		"start only":     {func(path string) error { return writeWithTime(path, half+rows, path) }, "DOUBLE 2.5"},
+		"another file": {func(path string) error {
+			return errors.Join(writeWithTime(path+"2", late, path), os.Rename(path+"2", path))
+		}, "DOUBLE 102.5"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eng := newEngine(t)
+			path := registerJSON(t, eng, "src", "in.json", before)
+			if err := c.change(path); err != nil {
+				t.Fatal(err)
+			}
+			// After the file is read a change is an error, unless the view is up to date.
+			err := eng.Unchanged()
+			if changed := err != nil && strings.Contains(err.Error(), "changed during the run"); changed != (name != "nothing") {
+				t.Errorf("after the read: error = %v", err)
+			}
+			if err := errors.Join(eng.Refresh(), eng.Unchanged()); err != nil {
+				t.Error(err)
+			}
+			got, err := eng.ScalarString("SELECT any_value(typeof(a)) || ' ' || sum(a) FROM src")
+			if err != nil || strings.TrimSuffix(got, ".0") != c.want {
+				t.Errorf("got %q, error %v, want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
+// writeWithTime writes a file and gives it the modification time that like has.
+func writeWithTime(path, content, like string) error {
+	info, err := os.Stat(like)
+	if err != nil {
+		return err
+	}
+	return errors.Join(os.WriteFile(path, []byte(content), 0o644), os.Chtimes(path, time.Time{}, info.ModTime()))
 }
 
 // DuckDB has views of its own with these names.

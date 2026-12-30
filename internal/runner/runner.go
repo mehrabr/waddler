@@ -66,6 +66,9 @@ func Run(p *config.Pipeline) (*Result, error) {
 		}
 	}
 
+	if err := eng.Refresh(); err != nil {
+		return nil, fmt.Errorf("runner: %w", err)
+	}
 	log.Info("running transform")
 	if err := eng.Materialize(resultTable, p.Transform); err != nil {
 		return nil, fmt.Errorf(
@@ -86,7 +89,7 @@ func Run(p *config.Pipeline) (*Result, error) {
 		log.Info("all validation rules passed")
 	}
 
-	for _, unchanged := range checks {
+	for _, unchanged := range append(checks, eng.Unchanged) {
 		if err := unchanged(); err != nil {
 			return nil, fmt.Errorf("runner: %w", err)
 		}
