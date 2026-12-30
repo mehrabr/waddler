@@ -242,6 +242,14 @@ Some of these pipelines ran before but lost rows without saying so.
   when it uses several threads, and still does not.
   Where rows tie in `ORDER BY ... LIMIT`, a run can occasionally keep different tied
   rows.
+- **If such a file changes before the transform starts, DuckDB detects its types
+  again**, so the run goes on as it did before. **If it first changes while the
+  transform or the checks run, the run fails before anything is written.** Run it
+  again. Rows added at the end are enough for that, and so is a new modification time
+  alone, from `touch` or an identical copy, or if the file is moved or deleted after
+  it was read. waddler compares the file's identity, size, time and first 64 KB. In
+  the first version of this change it did not look, and a file that changed could
+  give nulls or rounded numbers without an error.
 - These files are still read each time: up to 32 MB; `.gz` and `.zst`; listed after
   a Postgres or MotherDuck source; without a line break after the last row, unless
   the file is an array; rows that are not objects; dates inside another object or

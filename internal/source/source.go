@@ -93,6 +93,11 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 		}
 	}
 	info, err := os.Stat(s.Path)
+	large := s.Type == "json" && info != nil && info.Size() > largeJSON
+	var changed func() bool
+	if large { // before the first read, to notice every change after it
+		changed = fileChanged(s.Path)
+	}
 	switch s.Type {
 	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
@@ -103,15 +108,54 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err != nil {
 		return fmt.Errorf("source %q: %s: %w", s.Name, s.Path, err)
 	}
-	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
+	view := fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)
+	if err := eng.CreateView(s.Name, view); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
-	if s.Type == "json" && info != nil && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
-		if err := fixJSONTypes(eng, s.Name, path); err != nil {
+	if large && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
+		fixed, err := fixJSONTypes(eng, s.Name, path)
+		if err != nil {
 			return fmt.Errorf("source %q: %w", s.Name, err)
+		}
+		if fixed {
+			eng.OnChange(func() error {
+				if !changed() {
+					return nil
+				}
+				changed = func() bool { return false } // from now on DuckDB detects the types each time
+				if err := eng.CreateView(s.Name, view); err != nil {
+					return fmt.Errorf("source %q: %w", s.Name, err)
+				}
+				return nil
+			}, func() error {
+				if changed() {
+					return errChanged(s)
+				}
+				return nil
+			})
 		}
 	}
 	return nil
+}
+
+// fileChanged returns a function that reports whether the file has changed since:
+// another file has its name, or its size, time or first 64 KB differ. A file that is
+// gone counts as changed, because it may have changed first, as a rotated log does.
+func fileChanged(file string) func() bool {
+	before, err := os.Stat(file)
+	start, _ := fileStart(file)
+	return func() bool {
+		now, statErr := os.Stat(file)
+		if err != nil || statErr != nil {
+			return true
+		}
+		if !os.SameFile(before, now) || now.Size() != before.Size() || !now.ModTime().Equal(before.ModTime()) {
+			return true
+		}
+		// The time can be the same if the file was written just before the first look.
+		startNow, err := fileStart(file)
+		return err != nil || !bytes.Equal(startNow, start)
+	}
 }
 
 // escapeGlob makes DuckDB read data[1].csv as a name, not as a pattern. In a
@@ -415,10 +459,14 @@ func Watch(s config.Source) (check func() error) {
 	before, _ := fileStart(s.Path) // Register reports a file that cannot be read
 	return func() error {
 		if now, err := fileStart(s.Path); err == nil && !bytes.HasPrefix(now, before) {
-			return fmt.Errorf("source %q: %s changed during the run; run the pipeline again", s.Name, s.Path)
+			return errChanged(s)
 		}
 		return nil
 	}
+}
+
+func errChanged(s config.Source) error {
+	return fmt.Errorf("source %q: %s changed during the run; run the pipeline again", s.Name, s.Path)
 }
 
 func fileStart(file string) ([]byte, error) {
@@ -558,26 +606,26 @@ func anyRowCount(eng *engine.Engine, statements []string) bool {
 // fixJSONTypes replaces the view name of the JSON file path with one that has the
 // same columns and types written out. DuckDB would read the whole file to detect
 // them again each time the view is used, and that is slow. A file that could give
-// other values that way keeps its view.
-func fixJSONTypes(eng *engine.Engine, name, path string) error {
+// other values that way keeps its view. It reports whether it replaced the view.
+func fixJSONTypes(eng *engine.Engine, name, path string) (fixed bool, err error) {
 	// duckdb_columns() asks every attached database for its tables. That can be slow
 	// or fail, so a JSON source listed after a Postgres one also keeps its view.
 	// DESCRIBE would not ask them, but it detects the types again.
 	databases, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_databases() WHERE NOT internal")
 	if err != nil || databases > 1 {
-		return err
+		return false, err
 	}
 	found, err := eng.ScalarString("SELECT to_json(list({'Name': column_name, 'Type': data_type} ORDER BY column_index))::VARCHAR " +
 		"FROM duckdb_columns() WHERE NOT internal AND database_name = current_database() AND schema_name = 'main' AND table_name = " + sqlutil.QuoteLiteral(name))
 	if err != nil {
-		return err
+		return false, err
 	}
 	var columns []struct{ Name, Type string }
 	if err := json.Unmarshal([]byte(found), &columns); err != nil {
-		return err
+		return false, err
 	}
 	if len(columns) == 1 && columns[0].Name == "json" { // the rows may not be objects
-		return nil
+		return false, nil
 	}
 	names := map[string]bool{}
 	for _, c := range columns {
@@ -589,7 +637,7 @@ func fixJSONTypes(eng *engine.Engine, name, path string) error {
 		// DuckDB renames an empty key to C and its position, and the key A next to a to A_1.
 		renamed := numbered.FindStringSubmatch(strings.ToLower(c.Name))
 		if c.Name == fmt.Sprintf("C%d", i) || renamed != nil && names[renamed[1]] {
-			return nil
+			return false, nil
 		}
 		field := sqlutil.QuoteLiteral(c.Name) + ": "
 		types = append(types, field+sqlutil.QuoteLiteral(c.Type))
@@ -597,7 +645,7 @@ func fixJSONTypes(eng *engine.Engine, name, path string) error {
 			texts = append(texts, field+"'VARCHAR'")
 			odd += " OR NOT regexp_full_match(" + sqlutil.QuoteIdent(c.Name) + ", '" + iso + "')"
 		} else if strings.Contains(c.Type, "DATE") || strings.Contains(c.Type, "TIMESTAMP") { // inside another type
-			return nil
+			return false, nil
 		}
 	}
 	read := func(columns []string) string {
@@ -606,13 +654,12 @@ func fixJSONTypes(eng *engine.Engine, name, path string) error {
 	if len(texts) > 0 {
 		odds, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM " + read(texts) + " WHERE " + odd + " LIMIT 1)")
 		if err != nil || odds > 0 {
-			return nil // the view reports the error if the transform uses these columns
+			return false, nil // the view reports the error if the transform uses these columns
 		}
 	}
 	// This fails if a type has a key with no name, which DuckDB prints without quotes.
 	// The first view is then still there.
-	_ = eng.CreateView(name, "SELECT * FROM "+read(types))
-	return nil
+	return eng.CreateView(name, "SELECT * FROM "+read(types)) == nil, nil
 }
 
 // readEnds reads a whole file, unpacking gzip and zstd, and returns its first and
