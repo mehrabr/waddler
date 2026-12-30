@@ -359,3 +359,22 @@ Some of these pipelines ran before but lost rows without saying so.
   because of it. The rules are listed in order, so look at the first one first.
 - A failing rule without a name is shown as `rule #2`, by its place in the file, not
   as `""`.
+
+---
+
+# Dates such as 01/02/2024 in CSV files
+
+- **waddler now warns when DuckDB had to guess the order of day and month.** It reads
+  `01/02/2024` as 1 February if no day in the file is above 12, and as 2 January once
+  the file also has `01/13/2024` near its start. So a daily export could change its meaning from one
+  day to the next. `01/02/24` is read as 24 February 2001. The warning comes once per
+  source, only if every value fits another order too and would give another date.
+  It lists each order that fits as a line to copy into `options`.
+- **New CSV options `dateformat` and `timestampformat` state the format**, such as
+  `"%m/%d/%Y"`. A format without a day, month or year, such as `MM/DD/YYYY`, is refused.
+  waddler warns if no column was read with a stated format.
+- Without the options every value and type is as before. A file whose dates fit more
+  than one order is read once more for each other order, to check all its rows, and
+  again if its timestamps do too. Other files take no longer.
+- JSON files have no such warning or option. There DuckDB reads `01-02-2024` as
+  1 February even in a column that also has `01-13-2024`, which it reads as 13 January.
