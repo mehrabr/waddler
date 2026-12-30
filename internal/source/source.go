@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,7 +26,7 @@ import (
 func Register(eng *engine.Engine, s config.Source) error {
 	switch s.Type {
 	case "csv":
-		return registerFile(eng, s, "read_csv_auto")
+		return registerFile(eng, s, "read_csv")
 	case "json":
 		return registerFile(eng, s, "read_json_auto")
 	case "parquet":
@@ -76,6 +77,9 @@ func checkPath(s config.Source) error {
 // error: 1.5 becomes 2 among whole numbers, and a date loses its time.
 const wholeFile = ", sample_size = -1"
 
+// startOfFile is DuckDB's default. It is always given, because csvTypes relies on it.
+const startOfFile = ", sample_size = 20480"
+
 func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := checkPath(s); err != nil {
 		return err
@@ -88,7 +92,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 			return fmt.Errorf("source %q: option %q is not supported for %s", s.Name, key, s.Type)
 		}
 	}
-	var err error
+	info, err := os.Stat(s.Path)
 	switch s.Type {
 	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
@@ -101,6 +105,11 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	}
 	if err := eng.CreateView(s.Name, fmt.Sprintf("SELECT * FROM %s(%s)", fn, args)); err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
+	}
+	if s.Type == "json" && info != nil && info.Size() > largeJSON && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
+		if err := fixJSONTypes(eng, s.Name, path); err != nil {
+			return fmt.Errorf("source %q: %w", s.Name, err)
+		}
 	}
 	return nil
 }
@@ -122,7 +131,7 @@ var (
 const csvHint = "fix stray quotes and rows with more or fewer columns than the others, or describe the file under options: " +
 	`skip (number of lines above the header), comment (such as "#"), delim (such as ";")`
 
-// checkCSV returns the read_csv_auto arguments for path. Left to itself, DuckDB
+// checkCSV returns the read_csv arguments for path. Left to itself, DuckDB
 // does not fail on uneven rows: it skips lines until the rest is even, or reads
 // each line as one column. So skip and comment are always set here, and a file
 // that loads as one column must not have a delimiter outside quotes. The quote is
@@ -155,7 +164,7 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		}
 	}
 
-	if _, _, err := readEnds(file); err != nil { // DuckDB loads part of a cut .gz or .zst file
+	if err := checkPacked(file); err != nil {
 		return "", err
 	}
 
@@ -179,15 +188,20 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 	}
 	fixed := fmt.Sprintf(`%s, skip = %d, comment = %s, quote = '"'`, path, above, comment)
 	args := fixed + delimArg
+	if escapeIsUnused(file) {
+		args += ", escape = ''"
+	}
 
-	// If the file loads as one column, these are the settings DuckDB detected.
-	detected, err := eng.ScalarString(`SELECT CASE WHEN len(Columns) > 1 THEN '' ELSE
-		', escape = ''' || replace(replace(Escape, '(empty)', ''), '''', '''''') || '''' ||
-		if(NewLineDelimiter = '\r\n', ', new_line = ''\r\n''', '') END FROM sniff_csv(` + args + ")")
+	found, err := sniffCSV(eng, args+startOfFile)
 	if err != nil {
 		return "", csvError(err)
 	}
-	if detected != "" {
+	if len(found.columns) == 1 {
+		detected := ", escape = " + sqlutil.QuoteLiteral(found.escape)
+		args = fixed + delimArg
+		if found.newLine == `\r\n` {
+			detected += `, new_line = '\r\n'`
+		}
 		for _, delim := range delims {
 			_, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + fixed + detected + ", delim = " + sqlutil.QuoteLiteral(delim) +
 				", auto_detect = false, header = false, columns = {'line': 'VARCHAR'})")
@@ -201,76 +215,219 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 			}
 		}
 		// Without new_line, DuckDB can lose the first row of a CRLF file with one column.
-		args = fixed + delimArg + detected
+		args += detected
+		if found, err = sniffCSV(eng, args+startOfFile); err != nil {
+			return "", csvError(err)
+		}
+	} else {
+		args = fixed + ", delim = " + sqlutil.QuoteLiteral(found.delim)
 	}
 	// The sniffer reads only the start of the file. Counting checks every row.
-	if _, err := eng.ScalarInt64("SELECT count(*) FROM read_csv_auto(" + args + ")"); err != nil {
+	rows, plain := countPlain(eng, fixed, found)
+	if plain != nil && !slices.Contains(plain, false) {
+		return found.read(fixed), nil
+	}
+	if plain == nil {
+		if rows, err = eng.ScalarInt64("SELECT count(*) FROM read_csv(" + found.read(fixed) + ")"); err != nil {
+			return "", csvError(err)
+		}
+	}
+	if err := csvTypes(eng, fixed, args, rows, plain, &found); err != nil {
 		return "", csvError(err)
 	}
-	columnTypes, err := csvTypes(eng, fixed, args, detected == "")
-	if err != nil {
-		return "", csvError(err)
-	}
-	return columnTypes, nil
+	return found.read(fixed), nil
 }
 
-// csvTypes adds the column types to args, chosen from the whole file. They are
-// chosen once and fixed: DuckDB would detect them again each time the file is
-// used, and that is slow. The delimiter and header stay as DuckDB finds them in
-// the start of the file, because that is how the rows were checked.
-func csvTypes(eng *engine.Engine, fixed, args string, findDelim bool) (string, error) {
-	var delim, header, columns, formats string
-	if err := eng.QueryRow("SELECT Delimiter, HasHeader::VARCHAR FROM sniff_csv("+args+")", &delim, &header); err != nil {
-		return "", err
-	}
-	if findDelim {
-		args = fixed + ", delim = " + sqlutil.QuoteLiteral(delim)
-	}
-	header = ", header = " + header
-	// Fixing the header changes the types that DuckDB finds, so that is done only
-	// if the whole file would move it.
+// csvFormat is how DuckDB reads a CSV file.
+type csvFormat struct {
+	delim, escape, newLine, header string
+	columns                        []struct{ Name, Type string }
+	dates                          string // the dateformat and timestampformat arguments, if any
+}
+
+// sniffCSV asks DuckDB to detect the format of a file. That takes about as long
+// as reading 100,000 rows, and read_csv_auto does it in every statement.
+func sniffCSV(eng *engine.Engine, args string) (f csvFormat, err error) {
 	// The usual date format is left out: with it, DuckDB reads infinity as 1900-01-01.
-	const settings = `SELECT ', header = ' || HasHeader, to_json(Columns)::VARCHAR,
+	var columns string
+	err = eng.QueryRow(`SELECT Delimiter, replace(Escape, '(empty)', ''), NewLineDelimiter, HasHeader::VARCHAR, to_json(Columns)::VARCHAR,
 		coalesce(format(', dateformat = ''{}''', replace(nullif(DateFormat, '%Y-%m-%d'), '''', '''''')), '') ||
 		coalesce(format(', timestampformat = ''{}''', replace(TimestampFormat, '''', '''''')), '')
-		FROM sniff_csv(`
-	var moved string
-	err := eng.QueryRow(settings+args+", sample_size = -1)", &moved, &columns, &formats)
-	args += header
-	if err == nil && moved != header {
-		err = eng.QueryRow(settings+args+", sample_size = -1)", &moved, &columns, &formats)
-	}
+		FROM sniff_csv(`+args+")", &f.delim, &f.escape, &f.newLine, &f.header, &columns, &f.dates)
 	if err != nil {
-		return "", err
+		return f, err
 	}
-	var found []struct{ Name, Type string }
-	if err := json.Unmarshal([]byte(columns), &found); err != nil {
-		return "", err
+	return f, json.Unmarshal([]byte(columns), &f.columns)
+}
+
+// read returns read_csv arguments that leave DuckDB nothing to detect.
+func (f csvFormat) read(fixed string) string {
+	columns, types := make([]string, len(f.columns)), make([]string, len(f.columns))
+	named := true
+	for i, c := range f.columns {
+		types[i] = sqlutil.QuoteLiteral(c.Type)
+		columns[i] = sqlutil.QuoteLiteral(c.Name) + ": " + types[i]
+		named = named && !strings.Contains(c.Name, "\x00")
 	}
-	withTypes := func() string {
-		types := make([]string, len(found))
-		for i, c := range found {
-			types[i] = sqlutil.QuoteLiteral(c.Type)
+	schema := "auto_detect = false, columns = {" + strings.Join(columns, ", ") + "}"
+	if !named { // SQL text cannot hold the name, so DuckDB has to detect it each time
+		schema = "types = [" + strings.Join(types, ", ") + "]"
+	}
+	return fmt.Sprintf("%s, delim = %s, escape = %s, new_line = '%s', header = %s, %s%s",
+		fixed, sqlutil.QuoteLiteral(f.delim), sqlutil.QuoteLiteral(f.escape), f.newLine, f.header, schema, f.dates)
+}
+
+// escapeIsUnused reports whether a small file has no quote and no backslash.
+// DuckDB looks for an escape character only inside quotes, so every escape
+// setting reads such a file alike, and it need not try each one. That is most of
+// the time it takes to detect a format. One quote is enough to need the setting:
+// "x" "y" is read as x y with some settings and fails with others.
+func escapeIsUnused(file string) bool {
+	info, err := os.Stat(file)
+	if err != nil || info.Size() > 4<<20 || strings.HasSuffix(file, ".gz") || strings.HasSuffix(file, ".zst") {
+		return false
+	}
+	text, err := os.ReadFile(file)
+	packed := bytes.HasPrefix(text, []byte("\x1f\x8b")) // whatever its name
+	return err == nil && !packed && !bytes.ContainsAny(text, "\"\\")
+}
+
+// plainValue has, for each type, a test that a value is written in the one plain
+// way that DuckDB always takes for that type. Such a value is also kept exactly:
+// numbers with a decimal point may have 15 digits, which is what a DOUBLE holds.
+// TestPlainTypesMatchDuckDB checks these tests against DuckDB.
+var plainValue = map[string]string{
+	"BIGINT":    "TRY_CAST(%[1]s AS BIGINT)::VARCHAR = %[1]s",
+	"DOUBLE":    `strlen(%[1]s) <= 16 AND regexp_full_match(%[1]s, '-?(0|[1-9][0-9]{0,14})(\.[0-9]+)?')`,
+	"DATE":      "strlen(%[1]s) = 10 AND TRY_CAST(%[1]s AS DATE)::VARCHAR = %[1]s",
+	"TIMESTAMP": "strlen(%[1]s) = 19 AND TRY_CAST(%[1]s AS TIMESTAMP)::VARCHAR = %[1]s",
+	"BOOLEAN":   "%[1]s IN ('true', 'false')",
+	"VARCHAR":   "strlen(%[1]s) >= 0", // always true, but reading a text that is not UTF-8 fails
+}
+
+// countPlain counts the rows and says which columns are plain: each value is empty
+// or plain for the type that DuckDB found in the start of the file, and a text
+// column has text near the start or is empty. If all are, DuckDB would find the
+// same types in the whole file, and takes several times as long to do it. It
+// returns nil if the first rows already are not plain or the scan fails.
+func countPlain(eng *engine.Engine, fixed string, found csvFormat) (rows int64, plain []bool) {
+	if len(found.columns) < 2 || found.dates != "" {
+		return 0, nil
+	}
+	text := found
+	text.columns = slices.Clone(found.columns)
+	hasText, tests := make([]string, len(found.columns)), make([]string, len(found.columns))
+	for i, c := range found.columns {
+		if plainValue[c.Type] == "" {
+			return 0, nil
 		}
-		return args + ", types = [" + strings.Join(types, ", ") + "]"
+		name := sqlutil.QuoteIdent(c.Name)
+		text.columns[i].Type = "VARCHAR"
+		hasText[i] = "count(nullif(" + name + ", '')) > 0"
+		tests[i] = "coalesce(bool_and(coalesce(" + fmt.Sprintf(plainValue[c.Type], name) + ", " + name + " IS NULL)), true)"
+	}
+	scan := func(from string, tests []string) (rows int64, results []bool) {
+		var list string
+		err := eng.QueryRow("SELECT count(*), to_json(["+strings.Join(tests, ", ")+"])::VARCHAR FROM "+from, &rows, &list)
+		if err != nil || json.Unmarshal([]byte(list), &results) != nil {
+			return 0, nil
+		}
+		return rows, results
+	}
+	file := "read_csv(" + text.read(fixed) + ")"
+	_, start := scan("(SELECT * FROM "+file+" LIMIT 2000)", append(hasText, tests...))
+	if start == nil || slices.Contains(start[len(hasText):], false) {
+		return 0, nil
+	}
+	for i, c := range found.columns {
+		if c.Type == "VARCHAR" && !start[i] {
+			tests[i] = "count(nullif(" + sqlutil.QuoteIdent(c.Name) + ", '')) = 0"
+		}
+	}
+	return scan(file, tests)
+}
+
+// sampleRows is fewer rows than the sniffer reads with startOfFile.
+const sampleRows = 20_000
+
+// csvTypes sets the column types in found, chosen from the whole file. The
+// delimiter and header stay as DuckDB finds them in the start of the file,
+// because that is how the rows were checked. plain is from countPlain.
+func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, found *csvFormat) error {
+	sampled := found.columns
+	if rows > sampleRows { // otherwise the sniffer has seen every row
+		whole, err := sniffCSV(eng, args+wholeFile)
+		// Fixing the header changes the types that DuckDB finds, so that is done only
+		// if the whole file would move it.
+		if err == nil && whole.header != found.header {
+			whole, err = sniffCSV(eng, args+", header = "+found.header+wholeFile)
+		}
+		if err != nil {
+			return err
+		}
+		found.columns, found.dates = whole.columns, whole.dates
 	}
 	// DuckDB can choose TIMESTAMP although a late value has a time zone, and drop the zone.
-	for i, c := range found {
-		if c.Type != "TIMESTAMP" {
-			continue
-		}
-		found[i].Type = "VARCHAR"
-		zones, err := eng.ScalarInt64(fmt.Sprintf(`SELECT count(*) FROM read_csv_auto(%[1]s)
-			WHERE regexp_matches(%[2]s, ':\d\d?(\.\d+)?\s*([+-]\d\d?(:?\d\d)*|[A-Za-z][A-Za-z/_]*)\s*$')
-			AND NOT regexp_matches(%[2]s, '(?i)[ap]\.?m\.?\s*$')`, withTypes(), sqlutil.QuoteIdent(c.Name)))
-		if err != nil {
-			return "", err
-		}
-		if zones == 0 {
-			found[i].Type = c.Type
+	asText := *found
+	asText.columns = slices.Clone(found.columns)
+	var times []int
+	var zoned []string
+	for i, c := range found.columns {
+		if c.Type == "TIMESTAMP" {
+			if i < len(plain) && plain[i] && sampled[i].Type == "TIMESTAMP" {
+				continue // a plain timestamp has no zone
+			}
+			asText.columns[i].Type = "VARCHAR"
+			times = append(times, i)
+			zoned = append(zoned, fmt.Sprintf(`count(*) FILTER (
+				WHERE regexp_matches(%[1]s, ':\d\d?(\.\d+)?\s*([+-]\d\d?(:?\d\d)*|[A-Za-z][A-Za-z/_]*)\s*$')
+				AND NOT regexp_matches(%[1]s, '(?i)[ap]\.?m\.?\s*$')) > 0`, sqlutil.QuoteIdent(c.Name)))
 		}
 	}
-	return withTypes() + formats, nil
+	if len(times) == 0 {
+		return nil
+	}
+	var result string
+	if err := eng.QueryRow("SELECT to_json(["+strings.Join(zoned, ", ")+"])::VARCHAR FROM read_csv("+asText.read(fixed)+")", &result); err != nil {
+		return err
+	}
+	var hasZone []bool
+	if err := json.Unmarshal([]byte(result), &hasZone); err != nil {
+		return err
+	}
+	for i, column := range times {
+		if hasZone[i] {
+			found.columns[column].Type = "VARCHAR"
+		}
+	}
+	return nil
+}
+
+// Watch is called before Register. The check it returns is for after the last read
+// of the source. It fails if another program has replaced a CSV file in between:
+// DuckDB is told the column names and the format, so it would put new columns under
+// old names, or find no rows, without an error. The start of the file shows this.
+// A file that has only grown passes, because its start is the same.
+func Watch(s config.Source) (check func() error) {
+	if s.Type != "csv" {
+		return func() error { return nil }
+	}
+	before, _ := fileStart(s.Path) // Register reports a file that cannot be read
+	return func() error {
+		if now, err := fileStart(s.Path); err == nil && !bytes.HasPrefix(now, before) {
+			return fmt.Errorf("source %q: %s changed during the run; run the pipeline again", s.Name, s.Path)
+		}
+		return nil
+	}
+}
+
+func fileStart(file string) ([]byte, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 64<<10))
 }
 
 // csvError swaps DuckDB's list of settings, which a pipeline cannot use, for those it can.
@@ -293,6 +450,168 @@ func checkJSON(file string) error {
 	case first == '[' && last != ']':
 		return errors.New("the JSON array has no closing ]; the file may be cut off")
 	}
+	return nil
+}
+
+// checkPacked fails if a gzip or zstd file is cut off or corrupt. DuckDB loads part of one.
+func checkPacked(file string) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	magic := make([]byte, 2)
+	if _, err := io.ReadFull(f, magic); err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	if string(magic) != "\x1f\x8b" && !strings.HasSuffix(file, ".zst") {
+		return nil
+	}
+	_, _, err = readEnds(file)
+	return err
+}
+
+// isoValue is the text of a date or time that DuckDB reads alike with and without
+// detection. Others differ: a time zone is dropped, and 24-01-02 is in the year 24.
+var isoValue = map[string]string{
+	"DATE":      `\d{4}-\d\d-\d\d`,
+	"TIMESTAMP": `\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d{1,6})?Z?`,
+}
+
+// DuckDB reads a small packed file on one thread, but not with the types written out.
+var packedFile = regexp.MustCompile(`(?i)\.(gz|zst)$`)
+
+// Up to this size DuckDB reads a file in one piece and on one thread, so rows always
+// come in the same order. With the types written out it would use more threads.
+var largeJSON int64 = 32 << 20
+
+var numbered = regexp.MustCompile(`(?s)^(.*)_\d+$`)
+
+// endsLine reports whether the file ends with a line break or as an array. DuckDB can
+// read a last line without a break on a thread of its own, before the other lines.
+func endsLine(file string) bool {
+	f, err := os.Open(file)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	last := make([]byte, 1)
+	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
+		return false
+	}
+	_, err = f.Read(last)
+	return err == nil && (last[0] == '\n' || last[0] == ']')
+}
+
+var (
+	queryNode = regexp.MustCompile(`"type":"(\w+_NODE)"`)
+	fromTable = regexp.MustCompile(`"from_table":(?:\{"type":"(\w+)")?`)
+	otherSQL  = regexp.MustCompile(`"class":"SUBQUERY"|"setop_type":"(EXCEPT|INTERSECT)"|"sample":\{`)
+	limit     = regexp.MustCompile(`"type":"LIMIT_\w+",("limit":` + constant + `,"offset":(?:null|` + constant + `))?`)
+)
+
+// constant matches a plain whole number in a parsed statement.
+const constant = `\{"class":"CONSTANT","type":"VALUE_CONSTANT",[^{}]*"value":\{"type":\{"id":"INTEGER","type_info":null\},"is_null":false,"value":(\d+)\}\}`
+
+// largeTopN reports whether a parsed statement may sort rows and keep more than the
+// first 5000. DuckDB always holds up to 5000 rows without sorting the rest, but for
+// more it goes by the number of rows it expects.
+func largeTopN(parsed string) bool {
+	if !strings.Contains(parsed, `"orders":[{`) {
+		return false
+	}
+	for _, l := range limit.FindAllStringSubmatch(parsed, -1) {
+		rows, err := strconv.Atoi(l[2])
+		skipped, _ := strconv.Atoi(l[3]) // empty without an OFFSET
+		if err != nil || strings.HasPrefix(l[0], `"type":"LIMIT_PERCENT`) || rows+skipped > 5000 {
+			return true
+		}
+	}
+	return false
+}
+
+// anyRowCount reports whether DuckDB surely runs the statements in the same way for
+// any number of rows, going by its own parser. With the types written out it takes
+// every JSON file for 42 rows. That number decides which side of a join it loads, and
+// so the order of the rows, and whether a large top-N sorts the whole file in memory.
+// DuckDB also makes joins from subqueries in expressions, EXCEPT and INTERSECT.
+func anyRowCount(eng *engine.Engine, statements []string) bool {
+	for _, sql := range statements {
+		parsed, err := eng.ScalarString("SELECT json_serialize_sql(" + sqlutil.QuoteLiteral(sql) + "::VARCHAR)::VARCHAR")
+		if err != nil || !strings.HasPrefix(parsed, `{"error":false`) || otherSQL.MatchString(parsed) || largeTopN(parsed) {
+			return false
+		}
+		for _, node := range queryNode.FindAllStringSubmatch(parsed, -1) {
+			if node[1] != "SELECT_NODE" && node[1] != "SET_OPERATION_NODE" {
+				return false
+			}
+		}
+		for _, from := range fromTable.FindAllStringSubmatch(parsed, -1) {
+			if from[1] != "BASE_TABLE" && from[1] != "SUBQUERY" && from[1] != "EMPTY" {
+				return false
+			}
+		}
+	}
+	return len(statements) > 0
+}
+
+// fixJSONTypes replaces the view name of the JSON file path with one that has the
+// same columns and types written out. DuckDB would read the whole file to detect
+// them again each time the view is used, and that is slow. A file that could give
+// other values that way keeps its view.
+func fixJSONTypes(eng *engine.Engine, name, path string) error {
+	// duckdb_columns() asks every attached database for its tables. That can be slow
+	// or fail, so a JSON source listed after a Postgres one also keeps its view.
+	// DESCRIBE would not ask them, but it detects the types again.
+	databases, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_databases() WHERE NOT internal")
+	if err != nil || databases > 1 {
+		return err
+	}
+	found, err := eng.ScalarString("SELECT to_json(list({'Name': column_name, 'Type': data_type} ORDER BY column_index))::VARCHAR " +
+		"FROM duckdb_columns() WHERE NOT internal AND database_name = current_database() AND schema_name = 'main' AND table_name = " + sqlutil.QuoteLiteral(name))
+	if err != nil {
+		return err
+	}
+	var columns []struct{ Name, Type string }
+	if err := json.Unmarshal([]byte(found), &columns); err != nil {
+		return err
+	}
+	if len(columns) == 1 && columns[0].Name == "json" { // the rows may not be objects
+		return nil
+	}
+	names := map[string]bool{}
+	for _, c := range columns {
+		names[strings.ToLower(c.Name)] = true
+	}
+	var types, texts []string // texts are the types with dates as text
+	odd := "false"
+	for i, c := range columns {
+		// DuckDB renames an empty key to C and its position, and the key A next to a to A_1.
+		renamed := numbered.FindStringSubmatch(strings.ToLower(c.Name))
+		if c.Name == fmt.Sprintf("C%d", i) || renamed != nil && names[renamed[1]] {
+			return nil
+		}
+		field := sqlutil.QuoteLiteral(c.Name) + ": "
+		types = append(types, field+sqlutil.QuoteLiteral(c.Type))
+		if iso := isoValue[c.Type]; iso != "" {
+			texts = append(texts, field+"'VARCHAR'")
+			odd += " OR NOT regexp_full_match(" + sqlutil.QuoteIdent(c.Name) + ", '" + iso + "')"
+		} else if strings.Contains(c.Type, "DATE") || strings.Contains(c.Type, "TIMESTAMP") { // inside another type
+			return nil
+		}
+	}
+	read := func(columns []string) string {
+		return "read_json_auto(" + path + ", records = true, columns = {" + strings.Join(columns, ", ") + "})"
+	}
+	if len(texts) > 0 {
+		odds, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM " + read(texts) + " WHERE " + odd + " LIMIT 1)")
+		if err != nil || odds > 0 {
+			return nil // the view reports the error if the transform uses these columns
+		}
+	}
+	// This fails if a type has a key with no name, which DuckDB prints without quotes.
+	// The first view is then still there.
+	_ = eng.CreateView(name, "SELECT * FROM "+read(types))
 	return nil
 }
 
@@ -354,6 +673,7 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	if err != nil {
 		return fmt.Errorf("source %q: postgres connection failed: %w", s.Name, err)
 	}
+	conn = silentServer(conn) + conn
 	for _, stmt := range []string{"INSTALL postgres", "LOAD postgres"} {
 		if err := eng.Exec(stmt); err != nil {
 			return fmt.Errorf("source %q: load postgres extension: %w", s.Name, err)
@@ -381,9 +701,16 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 	}
 	table := fmt.Sprintf("%s.%s.%s", alias, sqlutil.QuoteIdent(schema), sqlutil.QuoteIdent(s.Table))
 	// Read enums as text: they sort by label, and an append still works after the enum gains a value.
-	casts, err := eng.ScalarString(`SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
+	enums := `SELECT coalesce(string_agg(format('CAST("{0}" AS VARCHAR{1}) AS "{0}"',
 		replace(column_name, '"', '""'), regexp_extract(column_type, '(\[\])*$')), ', '), '')
-		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`)
+		FROM (DESCRIBE ` + table + `) WHERE starts_with(column_type, 'ENUM(')`
+	casts, err := "", errors.New("not read yet")
+	if s.ReadsAll {
+		casts, err = readLargeRanges(eng, enums, alias+".pg_catalog.", schema, s.Table)
+	}
+	if err != nil { // also when the role may not read the catalog
+		casts, err = eng.ScalarString(enums)
+	}
 	if err != nil {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
@@ -394,6 +721,35 @@ func registerPostgres(eng *engine.Engine, s config.Source) error {
 		return fmt.Errorf("source %q: %w", s.Name, err)
 	}
 	return nil
+}
+
+// readLargeRanges returns the result of the enums query, and sets how many pages of
+// the table each Postgres query reads. DuckDB sends one query per 1,000 pages, even
+// to look up one row by primary key, so a 5 GB table takes 700 round trips. This
+// makes it about 16 queries, enough for the 4 connections DuckDB opens.
+//
+// Only for a table that is read to the end: when DuckDB stops early, it still
+// receives the rest of each open query. The setting stays at 1,000 for a smaller
+// table, and when the session has a timeout that a longer query could hit: one for
+// each statement, or one for a connection that waits in its transaction while the
+// others finish. Some hosts set the second to a day, which is long enough.
+//
+// The transaction saves as many round trips as the catalog queries take. Without
+// it, the driver prepares and runs the enums query in separate transactions.
+func readLargeRanges(eng *engine.Engine, enums, catalog, schema, table string) (string, error) {
+	casts, err := eng.ScalarString(`BEGIN; SET VARIABLE waddler_casts = (` + enums + `);
+		SET VARIABLE waddler_pages = (SELECT max(relpages)
+			FROM ` + catalog + `pg_class c JOIN ` + catalog + `pg_namespace n ON n.oid = c.relnamespace
+			WHERE nspname = ` + sqlutil.QuoteLiteral(schema) + ` AND relname = ` + sqlutil.QuoteLiteral(table) + `
+			AND (SELECT count(*) FROM ` + catalog + `pg_settings WHERE setting <> '0' AND (name = 'statement_timeout'
+				OR name = 'idle_in_transaction_session_timeout' AND TRY_CAST(setting AS BIGINT) < 3600000)) = 0);
+		COMMIT;
+		SET GLOBAL pg_pages_per_task = greatest(1000, coalesce(getvariable('waddler_pages'), 0) // 16);
+		SELECT getvariable('waddler_casts')`)
+	if err != nil {
+		_ = eng.Exec("ROLLBACK")
+	}
+	return casts, err
 }
 
 // expandDSN allows dsn: ${CRM_DSN}.
@@ -482,6 +838,28 @@ func splitDSN(dsn string) (string, map[string]string, error) {
 		}
 	}
 	return conn, passwords, nil
+}
+
+// silentServer returns settings that give up on a server that is gone. They go
+// before conn, from splitDSN, because the last of two equal settings wins.
+// By default Postgres clients wait forever for a server to accept a login, and
+// over 2 hours for one that disappears during a read. These allow 30 seconds for
+// each host, which is enough for one that has to wake up, and about 5 minutes
+// without a sign of life from the server's machine. The keepalives notice that
+// while waddler waits for data, and tcp_user_timeout (Linux only) after it sends.
+// A service file may set them too, and settings here would override it, so
+// nothing is added when one is in use.
+func silentServer(conn string) string {
+	// A quote inside a value has a backslash before it, so this cannot match one.
+	inDSN := strings.Contains(" "+conn, " service='")
+	if _, ok := os.LookupEnv("PGSERVICE"); ok || inDSN {
+		return ""
+	}
+	settings := "keepalives_idle='60' keepalives_interval='30' keepalives_count='8' tcp_user_timeout='300000' "
+	if _, ok := os.LookupEnv("PGCONNECT_TIMEOUT"); !ok {
+		settings += "connect_timeout='30' "
+	}
+	return settings
 }
 
 // registerMotherDuck reads from a MotherDuck cloud table. The ATTACH alias is
