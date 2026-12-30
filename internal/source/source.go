@@ -185,11 +185,16 @@ func checkCSV(eng *engine.Engine, file, path string, options map[string]string) 
 		args = fixed + ", delim = " + sqlutil.QuoteLiteral(found.delim)
 	}
 	// The sniffer reads only the start of the file. Counting checks every row.
-	rows, err := eng.ScalarInt64("SELECT count(*) FROM read_csv(" + found.read(fixed) + ")")
-	if err != nil {
-		return "", csvError(err)
+	rows, plain := countPlain(eng, fixed, found)
+	if plain != nil && !slices.Contains(plain, false) {
+		return found.read(fixed), nil
 	}
-	if err := csvTypes(eng, fixed, args, rows, &found); err != nil {
+	if plain == nil {
+		if rows, err = eng.ScalarInt64("SELECT count(*) FROM read_csv(" + found.read(fixed) + ")"); err != nil {
+			return "", csvError(err)
+		}
+	}
+	if err := csvTypes(eng, fixed, args, rows, plain, &found); err != nil {
 		return "", csvError(err)
 	}
 	return found.read(fixed), nil
@@ -249,13 +254,66 @@ func escapeIsUnused(file string) bool {
 	return err == nil && !packed && !bytes.ContainsAny(text, "\"\\")
 }
 
+// plainValue has, for each type, a test that a value is written in the one plain
+// way that DuckDB always takes for that type.
+var plainValue = map[string]string{
+	"BIGINT":    "TRY_CAST(%[1]s AS BIGINT)::VARCHAR = %[1]s",
+	"DOUBLE":    `regexp_full_match(%[1]s, '-?(0|[1-9][0-9]{0,15})(\.[0-9]{1,17})?')`,
+	"DATE":      "strlen(%[1]s) = 10 AND TRY_CAST(%[1]s AS DATE)::VARCHAR = %[1]s",
+	"TIMESTAMP": "strlen(%[1]s) = 19 AND TRY_CAST(%[1]s AS TIMESTAMP)::VARCHAR = %[1]s",
+	"BOOLEAN":   "%[1]s IN ('true', 'false')",
+	"VARCHAR":   "strlen(%[1]s) >= 0", // always true, but reading a text that is not UTF-8 fails
+}
+
+// countPlain counts the rows and says which columns are plain: each value is empty
+// or plain for the type that DuckDB found in the start of the file, and a text
+// column has text near the start or is empty. If all are, DuckDB would find the
+// same types in the whole file, and takes several times as long to do it. It
+// returns nil if the first rows already are not plain or the scan fails.
+func countPlain(eng *engine.Engine, fixed string, found csvFormat) (rows int64, plain []bool) {
+	if len(found.columns) < 2 || found.dates != "" {
+		return 0, nil
+	}
+	text := found
+	text.columns = slices.Clone(found.columns)
+	hasText, tests := make([]string, len(found.columns)), make([]string, len(found.columns))
+	for i, c := range found.columns {
+		if plainValue[c.Type] == "" {
+			return 0, nil
+		}
+		name := sqlutil.QuoteIdent(c.Name)
+		text.columns[i].Type = "VARCHAR"
+		hasText[i] = "count(nullif(" + name + ", '')) > 0"
+		tests[i] = "coalesce(bool_and(coalesce(" + fmt.Sprintf(plainValue[c.Type], name) + ", " + name + " IS NULL)), true)"
+	}
+	scan := func(from string, tests []string) (rows int64, results []bool) {
+		var list string
+		err := eng.QueryRow("SELECT count(*), to_json(["+strings.Join(tests, ", ")+"])::VARCHAR FROM "+from, &rows, &list)
+		if err != nil || json.Unmarshal([]byte(list), &results) != nil {
+			return 0, nil
+		}
+		return rows, results
+	}
+	file := "read_csv(" + text.read(fixed) + ")"
+	_, start := scan("(SELECT * FROM "+file+" LIMIT 2000)", append(hasText, tests...))
+	if start == nil || slices.Contains(start[len(hasText):], false) {
+		return 0, nil
+	}
+	for i, c := range found.columns {
+		if c.Type == "VARCHAR" && !start[i] {
+			tests[i] = "count(nullif(" + sqlutil.QuoteIdent(c.Name) + ", '')) = 0"
+		}
+	}
+	return scan(file, tests)
+}
+
 // sampleRows is fewer rows than the sniffer reads by default, 20480.
 const sampleRows = 20_000
 
 // csvTypes sets the column types in found, chosen from the whole file. The
 // delimiter and header stay as DuckDB finds them in the start of the file,
-// because that is how the rows were checked.
-func csvTypes(eng *engine.Engine, fixed, args string, rows int64, found *csvFormat) error {
+// because that is how the rows were checked. plain is from countPlain.
+func csvTypes(eng *engine.Engine, fixed, args string, rows int64, plain []bool, found *csvFormat) error {
 	if rows > sampleRows { // otherwise the sniffer has seen every row
 		whole, err := sniffCSV(eng, args+wholeFile)
 		// Fixing the header changes the types that DuckDB finds, so that is done only
@@ -274,7 +332,7 @@ func csvTypes(eng *engine.Engine, fixed, args string, rows int64, found *csvForm
 	var times []int
 	var zoned []string
 	for i, c := range found.columns {
-		if c.Type == "TIMESTAMP" {
+		if c.Type == "TIMESTAMP" && (i >= len(plain) || !plain[i]) { // a plain value has no zone
 			asText.columns[i].Type = "VARCHAR"
 			times = append(times, i)
 			zoned = append(zoned, fmt.Sprintf(`count(*) FILTER (

@@ -115,6 +115,7 @@ func TestFile_Fails(t *testing.T) {
 		"title above the header":    {"csv", "My report\na,b\n1,x\n2,y\n", uneven},
 		"short row after sample":    {"csv", evenRows + "3\n", "Line: 30002"},
 		"long row after sample":     {"csv", evenRows + "3,4,5\n", "Line: 30002"},
+		"not UTF-8 after sample":    {"csv", "a,b\n" + strings.Repeat("1,x\n", 30000) + "2,caf\xe9\n", "Line: 30002"},
 		"zero-byte CSV":             {"csv", "", empty},
 		"whitespace CSV":            {"csv", " \n\t\n\n", empty},
 		"byte order mark only":      {"csv", "\ufeff", empty},
@@ -278,6 +279,7 @@ func TestFile_LateValuesAreKept(t *testing.T) {
 		"csv evening":       {"csv", "01/02/2024 10:30:00 AM\n", "01/02/2024 10:30:00 PM\n", "2024-01-02 22:30:00"},
 		"csv leading zero":  {"csv", "1\n", "007\n", "007"},
 		"csv text":          {"csv", "1\n", "n/a\n", "n/a"},
+		"csv after nothing": {"csv", "\"\"\n", "2024-01-02\n", "2024-01-02"},
 		"json decimal":      {"json", `{"v":1}` + "\n", `{"v":1.5}`, "1.5"},
 		"json not a truth":  {"json", `{"v":true}` + "\n", `{"v":2}`, "2"},
 		"json nested value": {"json", `{"v":{"n":1}}` + "\n", `{"v":{"n":1.5}}`, "{'n': 1.5}"},
@@ -413,6 +415,85 @@ func TestWatch(t *testing.T) {
 				t.Errorf("error = %v, want one: %v", err, c.changed)
 			}
 		})
+	}
+}
+
+// Detecting the types in a whole file is slow. A scan that finds only plain values
+// after the start of the file replaces it; any other value brings it back.
+func TestCSV_WholeFileIsDetectedOnlyIfNeeded(t *testing.T) {
+	const row = "1,1.5,2024-01-01,2024-01-01 10:00:00,true,x,\n"
+	for name, c := range map[string]struct {
+		late  string
+		types string
+		scans int64
+	}{
+		"plain":           {"-20,-0.25,1999-12-31,1999-12-31 23:59:59,false,007,\n", "BIGINT,DOUBLE,DATE,TIMESTAMP,BOOLEAN,VARCHAR,VARCHAR", 0},
+		"empty":           {",,,,,,\n", "BIGINT,DOUBLE,DATE,TIMESTAMP,BOOLEAN,VARCHAR,VARCHAR", 0},
+		"leading zeros":   {"007,1.5,2024-01-01,2024-01-01 10:00:00,true,x,\n", "VARCHAR,DOUBLE,DATE,TIMESTAMP,BOOLEAN,VARCHAR,VARCHAR", 1},
+		"decimal zeros":   {"1,007.5,2024-01-01,2024-01-01 10:00:00,true,x,\n", "BIGINT,VARCHAR,DATE,TIMESTAMP,BOOLEAN,VARCHAR,VARCHAR", 1},
+		"time in a date":  {"1,1.5,2024-01-01 10:00:00,2024-01-01 10:00:00,true,x,\n", "BIGINT,DOUBLE,TIMESTAMP,TIMESTAMP,BOOLEAN,VARCHAR,VARCHAR", 1},
+		"time zone":       {"1,1.5,2024-01-01,2024-01-01 10:00:00+05,true,x,\n", "BIGINT,DOUBLE,DATE,VARCHAR,BOOLEAN,VARCHAR,VARCHAR", 1},
+		"number for true": {"1,1.5,2024-01-01,2024-01-01 10:00:00,2,x,\n", "BIGINT,DOUBLE,DATE,TIMESTAMP,VARCHAR,VARCHAR,VARCHAR", 1},
+		"empty no more":   {"1,1.5,2024-01-01,2024-01-01 10:00:00,true,x,5\n", "BIGINT,DOUBLE,DATE,TIMESTAMP,BOOLEAN,VARCHAR,BIGINT", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eng, err := engine.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer eng.Close()
+			if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "in.csv")
+			if err := os.WriteFile(path, []byte("i,n,d,t,b,s,e\n"+strings.Repeat(row, 30_000)+c.late), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+				t.Fatal(err)
+			}
+			if types, err := eng.ScalarString("SELECT string_agg(column_type, ',') FROM (DESCRIBE src)"); err != nil || types != c.types {
+				t.Errorf("types %s, error %v, want %s", types, err, c.types)
+			}
+			n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'in.csv') AND contains(message, 'sample_size')")
+			if err != nil || n != c.scans {
+				t.Errorf("DuckDB detected the types in the whole file %d times, error %v, want %d", n, err, c.scans)
+			}
+			// The plain scan has shown that plain timestamps have no zone.
+			zones := int64(0)
+			if name == "time zone" || name == "time in a date" {
+				zones = 1
+			}
+			n, err = eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'in.csv') AND contains(message, 'A-Za-z/_')")
+			if err != nil || n != zones {
+				t.Errorf("%d statements look for time zones, error %v, want %d", n, err, zones)
+			}
+		})
+	}
+}
+
+// A file whose first rows are not plain is not scanned in full to find that out.
+func TestCSV_PlainScanStopsAtTheStart(t *testing.T) {
+	for early, want := range map[string]int64{"x,1.5\n": 1, "x,1e5\n": 0} {
+		eng, err := engine.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer eng.Close()
+		if err := eng.Exec("CALL enable_logging('QueryLog')"); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "in.csv")
+		if err := os.WriteFile(path, []byte("a,b\n"+early+strings.Repeat("x,1.5\n", 3000)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.Register(eng, config.Source{Name: "src", Type: "csv", Path: path}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := eng.ScalarInt64("SELECT count(*) FROM duckdb_logs WHERE type = 'QueryLog' AND contains(message, 'in.csv') AND contains(message, 'bool_and') AND NOT contains(message, 'LIMIT 2000')")
+		if err != nil || n != want {
+			t.Errorf("%q: %d plain scans, error %v, want %d", early, n, err, want)
+		}
 	}
 }
 

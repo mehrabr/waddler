@@ -145,7 +145,8 @@ Some of these pipelines ran before but lost rows without saying so.
     first 20480 rows counted, and later values that did not fit were changed
     without an error: 1.5 became 2 in a column of whole numbers. One late word in
     a column of numbers now makes the column text. Before, the run failed. Large
-    files take longer: about 3 seconds instead of 1.5 for 3 million CSV rows.
+    files take longer, and most of all a CSV with values in a less usual form
+    after the first rows, such as 31/01/2024, 007 or 1e5.
 11. **`waddler hub` refuses to start when its port is in use.** Before, two hubs
     could share a port, and clients got authentication errors.
 
