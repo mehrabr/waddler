@@ -428,3 +428,16 @@ Some of these pipelines ran before but lost rows without saying so.
 - Files over 32 MB with such dates are mostly faster than before: their types are
   now written out, as for other large files. The run also fails now if such a file
   changes during the transform.
+
+---
+
+# MotherDuck
+
+- **MotherDuck sources and outputs connect again.** waddler gave the token as part of the
+  address. MotherDuck took it for a part of the database's name, so every run failed with
+  `no database/share named ...`.
+- **That error printed the token.** If a run failed that way, its token is in the output
+  and in the logs of `serve`. Replace it in MotherDuck.
+- `token:` was not used, only `MOTHERDUCK_TOKEN`. Now `token:` comes first, as documented.
+- All MotherDuck sources and the output of a pipeline must use the same token, because
+  DuckDB accepts one in a run. Different ones give an error.

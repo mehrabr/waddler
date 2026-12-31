@@ -16,6 +16,8 @@ import (
 )
 
 type Engine struct {
+	MotherDuckToken string // set by the motherduck package: DuckDB accepts one in a run
+
 	db                 *sql.DB
 	spill              string // folder
 	refresh, unchanged []func() error

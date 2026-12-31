@@ -3,6 +3,7 @@ package secret
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Expand resolves ${VAR} references in s, returning the expanded string.
@@ -26,7 +27,11 @@ func Expand(s string) (string, error) {
 // back to the MOTHERDUCK_TOKEN environment variable.
 func MotherDuckToken(field string) (string, error) {
 	if field != "" {
-		return Expand(field)
+		tok, err := Expand(field)
+		if err == nil && strings.TrimSpace(tok) == "" { // as for ${}
+			err = fmt.Errorf("the token: field gives an empty token")
+		}
+		return tok, err
 	}
 	if tok := os.Getenv("MOTHERDUCK_TOKEN"); tok != "" {
 		return tok, nil

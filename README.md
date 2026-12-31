@@ -95,7 +95,7 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
 | `json` | `path` | local JSON; optional `options`: `dateformat`, `timestampformat` (see below) |
 | `parquet` | `path` | local Parquet |
 | `postgres` | `dsn`, `table` | `dsn` may use `${VAR}`; optional `options.schema` (default `public`) |
-| `motherduck` | `table` | `MOTHERDUCK_TOKEN` env or `token: ${VAR}`; optional `database` (default `my_db`) |
+| `motherduck` | `table` | `MOTHERDUCK_TOKEN` env or `token: ${VAR}`; optional `database` (default `my_db`). One token for the whole pipeline |
 
 #### CSV files
 
@@ -233,6 +233,7 @@ each. That prevents accidents and simple tricks, but **it is not a sandbox**. A 
   the output
 - open web addresses and other databases, and so send data, or a password in
   `PGPASSWORD`, to another server
+- read the MotherDuck token, with `get_md_token()`
 - write or replace some files
 - **change your Postgres database**. waddler attaches it as read-only, but the
   function `postgres_execute` can get around that. Use a Postgres role that has
@@ -295,7 +296,7 @@ waddler run pipeline.yml
 ```
 
 `waddler` refuses literal tokens in YAML and never prints connection strings or
-tokens in its error output.
+tokens in its own messages.
 
 ## Development
 
