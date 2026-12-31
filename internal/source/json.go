@@ -1,10 +1,12 @@
 package source
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"regexp"
 	"strconv"
@@ -15,18 +17,163 @@ import (
 )
 
 // checkJSON fails on a blank file, and on an array without its closing bracket:
-// DuckDB loads one that is cut off after a comma.
-func checkJSON(file string) error {
-	first, last, err := readEnds(file, func([]byte) {})
+// DuckDB loads one that is cut off after a comma. It also looks for dates such as
+// 01-02-2024 on the way.
+func checkJSON(file string) (dashDates, error) {
+	found := dashDates{}
+	var end []byte // of the part before, for a date that lies in both
+	first, last, err := readEnds(file, func(text []byte) {
+		end = append(end, text[:min(len(text), dateWidth)]...)
+		found.look(end)
+		found.look(text)
+		if len(text) >= dateWidth {
+			end = text
+		}
+		end = append([]byte(nil), end[max(0, len(end)-dateWidth):]...)
+	})
 	switch {
 	case err != nil:
-		return err
+		return nil, err
 	case first == 0:
-		return errEmpty
+		return nil, errEmpty
 	case first == '[' && last != ']':
-		return errors.New("the JSON array has no closing ]; the file may be cut off")
+		return nil, errors.New("the JSON array has no closing ]; the file may be cut off")
 	}
-	return nil
+	return found, nil
+}
+
+// dashDates has DATE or TIMESTAMP, and after it %y or %Y for a year of two digits or of
+// more, if the file has a text such as 01-02-24 (DATE%y) or 01-02-2024 03:04:05.
+type dashDates map[string]bool
+
+// dateWidth is more than the part of a text that dashDate needs.
+const dateWidth = 24
+
+var dashDate = regexp.MustCompile(`^"\s*\d\d?-\d\d?-(\d+)(?:\s|\\[nrt])*("|[ T]\d\d?:)`)
+
+func (d dashDates) look(text []byte) {
+	for at := 0; ; at++ {
+		next := bytes.IndexByte(text[at:], '-')
+		if next < 0 {
+			return
+		}
+		at += next
+		start := at - 1 // of the one or two digits. This must be quick: 2024-01-02 also gets here
+		for start >= 0 && start > at-3 && '0' <= text[start] && text[start] <= '9' {
+			start--
+		}
+		for start >= 0 && text[start] == ' ' {
+			start--
+		}
+		if start < 0 || text[start] != '"' {
+			continue
+		}
+		if m := dashDate.FindSubmatch(text[start:min(len(text), start+dateWidth)]); m != nil {
+			kind := "DATE"
+			if m[2][0] != '"' {
+				kind = "TIMESTAMP"
+			}
+			if len(m[1]) > 2 {
+				d[kind+"%Y"] = true
+			} else {
+				d[kind+"%y"] = true
+			}
+		}
+	}
+}
+
+// jsonFormats has the formats that DuckDB detects in JSON, apart from those that start
+// with a year of four digits. It tries them on each value in this order. So in one column
+// it can read 01-02-2024 with the day first and 01-13-2024 with the month first. The last
+// two of each kind of time are not in DuckDB's list. They only show that a time is unclear.
+var jsonFormats = map[string][]string{
+	"DATE": {"%y-%m-%d", "%d-%m-%y", "%d-%m-%Y", "%m-%d-%y", "%m-%d-%Y"},
+	"TIMESTAMP": {"%y-%m-%d %H:%M:%S", "%d-%m-%y %H:%M:%S", "%d-%m-%Y %H:%M:%S",
+		"%m-%d-%y %I:%M:%S %p", "%m-%d-%Y %I:%M:%S %p",
+		"%m-%d-%y %H:%M:%S", "%m-%d-%Y %H:%M:%S", "%d-%m-%y %I:%M:%S %p", "%d-%m-%Y %I:%M:%S %p"},
+}
+
+// jsonDates returns the read_json_auto arguments that give the dates of a file one
+// format: the one stated under options, or else the first that gives every column the
+// type that DuckDB finds without it. DuckDB reads the file again to detect the types for
+// each format, but only if the file has dates such as 01-02-2024.
+func jsonDates(eng *engine.Engine, file, path string, found dashDates, options map[string]string) (args string, err error) {
+	types := func(args string) string {
+		t, err := eng.ScalarString("SELECT string_agg(column_type, ',') FROM (DESCRIBE FROM read_json_auto(" + path + wholeFile + args + "))")
+		if err != nil {
+			return err.Error()
+		}
+		return t
+	}
+	var guessed []any
+	for _, kind := range [][2]string{{"DATE", "dateformat"}, {"TIMESTAMP", "timestampformat"}} {
+		if stated, ok := options[kind[1]]; ok {
+			arg, err := checkFormat(eng, kind[1], stated)
+			if err != nil {
+				return "", err
+			}
+			args += arg
+			if !strings.Contains(types(args), kind[0]) {
+				warnUnused(file, kind[1], stated)
+			}
+			continue
+		}
+		short, long := found[kind[0]+"%y"], found[kind[0]+"%Y"]
+		if !short && !long {
+			continue
+		}
+		detected := types(args)
+		if !strings.Contains(detected, kind[0]) {
+			continue
+		}
+		option := ", " + kind[1] + " = "
+		// more also accepts a format that turns text into dates and keeps all other types.
+		fits := func(format string, more bool) bool {
+			read := args + option + sqlutil.QuoteLiteral(format)
+			before, now := strings.Split(detected, ","), strings.Split(types(read), ",")
+			if len(now) != len(before) {
+				return false
+			}
+			for i := range now {
+				if now[i] != before[i] && !(more && strings.Contains(before[i], "VARCHAR")) {
+					return false
+				}
+			}
+			if !short || strings.Contains(format, "%y") {
+				return true
+			}
+			// %Y reads 24 as the year 24.
+			n, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM read_json_auto(" + path + wholeFile + read +
+				`) AS _waddler_row WHERE regexp_matches(to_json(_waddler_row)::VARCHAR, '"00\d\d-\d\d-\d\d') LIMIT 1)`)
+			return err == nil && n == 0
+		}
+		if kind[0] == "DATE" && fits("%Y-%m-%d", false) {
+			continue // what looks like another date is in a column of other texts
+		}
+		var fit []string
+		for _, format := range jsonFormats[kind[0]] {
+			if !(short && strings.Contains(format, "%y") || long && strings.Contains(format, "%Y")) {
+				continue
+			}
+			if fits(format, len(fit) > 0) { // the first is used, and the others are only reported
+				fit = append(fit, format)
+			}
+		}
+		if len(fit) == 0 {
+			slog.Warn("the dates in this file have more than one format, so DuckDB can read 01-02-2024 as 1 February and 01-13-2024 as 13 January; state one under options, and convert the others in the transform",
+				"file", file, "option", kind[1])
+			continue
+		}
+		args += option + sqlutil.QuoteLiteral(fit[0])
+		if len(fit) > 1 {
+			guessed = append(guessed, "read", fit[0], "to_keep", kind[1]+": '"+fit[0]+"'")
+			for _, format := range fit[1:] {
+				guessed = append(guessed, "to_change", kind[1]+": '"+format+"'")
+			}
+		}
+	}
+	warnGuessed(file, guessed)
+	return args, nil
 }
 
 // isoValue is the text of a date or time that DuckDB reads alike with and without

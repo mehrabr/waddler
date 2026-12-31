@@ -61,7 +61,7 @@ CGO_ENABLED=1 go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 | Surface | What the tests check | Can an agent check it alone? |
 |---|---|---|
-| CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. A warning when the order of day and month is a guess. File names with `[`, `*` or `?` | Yes |
+| CSV, JSON and Parquet files | Every value, read back without waddler. Uneven, empty and cut files fail. Late values keep their type. CSV options. One order of day and month for the dates of a file, and a warning when it is a guess or a JSON file has several. File names with `[`, `*` or `?` | Yes |
 | Transform and checks | A semicolon or comment at the end, that only one reading statement runs, and that looking at the SQL first does not read a source again | Yes |
 | Postgres source | Values, enums, schemas, connection forms, and that errors hide the password. No test covers composite columns | Yes, with a local Postgres and network access |
 | `run`, `validate`, `sources` | Exit codes, messages, no output after a failure, Parquet compression names, misspelled keys, and that a killed run leaves no partial output | Yes |

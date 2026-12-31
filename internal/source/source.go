@@ -90,9 +90,9 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	}
 	// The path is quoted as a literal so spaces / quotes in the path are safe.
 	path := sqlutil.QuoteLiteral(escapeGlob(s.Path))
-	args := path
+	args, dates := path, ""
 	for key := range s.Options {
-		if s.Type != "csv" {
+		if s.Type != "csv" && (s.Type != "json" || key != "dateformat" && key != "timestampformat") {
 			return fmt.Errorf("option %q is not supported for %s", key, s.Type)
 		}
 	}
@@ -106,8 +106,11 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
 	case "json":
-		err = checkJSON(s.Path)
-		args += wholeFile
+		var found dashDates
+		if found, err = checkJSON(s.Path); err == nil {
+			dates, err = jsonDates(eng, s.Path, path, found, s.Options)
+		}
+		args += wholeFile + dates
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.Path, err)
@@ -116,7 +119,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, view); err != nil {
 		return err
 	}
-	if large && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
+	if large && dates == "" && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
 		fixed, err := fixJSONTypes(eng, s.Name, path)
 		if err != nil {
 			return err

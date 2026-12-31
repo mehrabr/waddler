@@ -19,7 +19,11 @@ func readWithLog(t *testing.T, name, content string, options map[string]string) 
 	before := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 	defer slog.SetDefault(before)
-	rows, err := readFile(t, "csv", name, content, options)
+	kind := "csv"
+	if strings.Contains(name, ".json") {
+		kind = "json"
+	}
+	rows, err := readFile(t, kind, name, content, options)
 	if err != nil {
 		t.Fatal(err)
 	}
