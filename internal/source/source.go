@@ -90,7 +90,9 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	}
 	// The path is quoted as a literal so spaces / quotes in the path are safe.
 	path := sqlutil.QuoteLiteral(escapeGlob(s.Path))
-	args, dates := path, ""
+	args := path
+	var found dashDates
+	var formats string // of dates in JSON
 	for key := range s.Options {
 		if s.Type != "csv" && (s.Type != "json" || key != "dateformat" && key != "timestampformat") {
 			return fmt.Errorf("option %q is not supported for %s", key, s.Type)
@@ -106,11 +108,10 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
 	case "json":
-		var found dashDates
 		if found, err = checkJSON(s.Path); err == nil {
-			dates, err = jsonDates(eng, s.Path, path, found, s.Options)
+			formats, err = statedFormats(eng, s.Options)
 		}
-		args += wholeFile + dates
+		args += wholeFile + formats
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.Path, err)
@@ -119,8 +120,27 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, view); err != nil {
 		return err
 	}
-	if large && dates == "" && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
-		fixed, err := fixJSONTypes(eng, s.Name, path)
+	// A JSON source listed after a Postgres one keeps its view: see viewColumns.
+	fix := large && !packedFile.MatchString(s.Path) && !strings.Contains(strings.ToLower(formats), "%z") && anyRowCount(eng, s.SQL) && endsLine(s.Path)
+	if fix {
+		attached, err := otherDatabases(eng)
+		if err != nil {
+			return err
+		}
+		fix = !attached
+	}
+	if !fix && len(found) == 0 && formats == "" {
+		return nil
+	}
+	columns, err := viewColumns(eng, s.Name)
+	if err != nil {
+		return err
+	}
+	dates, mixed := jsonDates(eng, s.Path, path, formats, columns, found, s.Options)
+	view = fmt.Sprintf("SELECT * FROM %s(%s%s)", fn, args, dates)
+	fixed := false
+	if fix {
+		fixed, err = fixJSONTypes(eng, s.Name, path, formats+dates, columns)
 		if err != nil {
 			return err
 		}
@@ -138,6 +158,9 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 				return nil
 			})
 		}
+	}
+	if !fixed && mixed {
+		return eng.CreateView(s.Name, view)
 	}
 	return nil
 }
