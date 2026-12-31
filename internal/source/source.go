@@ -136,7 +136,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err != nil {
 		return err
 	}
-	dates, mixed := jsonDates(eng, s.Path, path, formats, columns, found, s.Options)
+	dates := jsonDates(eng, s.Path, path, formats, columns, found, s.Options)
 	view = fmt.Sprintf("SELECT * FROM %s(%s%s)", fn, args, dates)
 	fixed := false
 	if fix {
@@ -159,7 +159,7 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 			})
 		}
 	}
-	if !fixed && mixed {
+	if !fixed && dates != "" { // also if DuckDB reads this file the same: the next may differ
 		return eng.CreateView(s.Name, view)
 	}
 	return nil

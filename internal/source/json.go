@@ -110,11 +110,10 @@ func statedFormats(eng *engine.Engine, options map[string]string) (args string, 
 type column struct{ Name, Type string }
 
 // jsonDates returns more arguments, which give the dates of the file one format: the
-// first that gives every column the type it has now, in columns. stated has the arguments
-// for the formats under options. It warns if another format also does, if none does, and if a stated format is
-// not used. mixed is false if DuckDB does the same without these arguments, because it
-// tries the first of jsonFormats first.
-func jsonDates(eng *engine.Engine, file, path, stated string, columns []column, found dashDates, options map[string]string) (dates string, mixed bool) {
+// first that gives every column the type it has now, in columns. stated has the
+// arguments for the formats under options. It warns if another format also does, if
+// none does, and if a stated format is not used.
+func jsonDates(eng *engine.Engine, file, path, stated string, columns []column, found dashDates, options map[string]string) (dates string) {
 	var guessed []any
 	for _, kind := range [][2]string{{"DATE", "dateformat"}, {"TIMESTAMP", "timestampformat"}} {
 		var names []string
@@ -145,7 +144,7 @@ func jsonDates(eng *engine.Engine, file, path, stated string, columns []column, 
 		var fit []string
 		dashes, ok := false, false
 		if !inside {
-			fit, dashes, ok = fitColumns(eng, path, names, formats)
+			fit, dashes, ok = fitColumns(eng, path, names, formats, short)
 		}
 		if !ok {
 			fit, dashes = fitTypes(eng, path+wholeFile+stated+dates, kind, columns, formats, short)
@@ -159,7 +158,6 @@ func jsonDates(eng *engine.Engine, file, path, stated string, columns []column, 
 			continue
 		}
 		dates += ", " + kind[1] + " = " + sqlutil.QuoteLiteral(fit[0])
-		mixed = mixed || fit[0] != formats[0]
 		if len(fit) > 1 {
 			guessed = append(guessed, "read", fit[0], "to_keep", kind[1]+": '"+fit[0]+"'")
 			for _, format := range fit[1:] {
@@ -168,31 +166,36 @@ func jsonDates(eng *engine.Engine, file, path, stated string, columns []column, 
 		}
 	}
 	warnGuessed(file, guessed)
-	return dates, mixed
+	return dates
 }
 
 // fitColumns returns the formats that fit every value of the named columns, and whether
-// there is a value such as 01-02-2024. DuckDB reads the columns as text for this. ok is
-// false if it does not find a column that way: it renames some keys.
-func fitColumns(eng *engine.Engine, path string, names, formats []string) (fit []string, dashes, ok bool) {
-	var types, counts, dashed []string
-	for _, name := range names {
+// there is a value such as 01-02-2024. DuckDB reads the file once for this, with the
+// columns as text, and keeps each different text. ok is false if it does not find a
+// column that way: it renames some keys.
+func fitColumns(eng *engine.Engine, path string, names, formats []string, short bool) (fit []string, dashes, ok bool) {
+	var types, texts []string
+	for i, name := range names {
 		types = append(types, sqlutil.QuoteLiteral(name)+": 'VARCHAR'")
-		counts = append(counts, "count("+sqlutil.QuoteIdent(name)+") > 0")
-		dashed = append(dashed, "regexp_matches("+sqlutil.QuoteIdent(name)+`, '^\s*\d\d?-')`)
+		texts = append(texts, fmt.Sprintf("{'c': %d, 'v': %s}", i, sqlutil.QuoteIdent(name)))
 	}
-	texts := " FROM read_json_auto(" + path + ", records = true, columns = {" + strings.Join(types, ", ") + "})"
-	if err := eng.QueryRow("SELECT "+strings.Join(counts, " AND ")+", coalesce(bool_or("+strings.Join(dashed, " OR ")+"), false)"+texts, &ok, &dashes); err != nil || !ok || !dashes {
+	// DISTINCT stands outside, because beside unnest it loses rows.
+	defer func() { _ = eng.Exec("DROP TABLE IF EXISTS temp._waddler_dates") }()
+	if err := eng.Exec("CREATE OR REPLACE TEMP TABLE _waddler_dates AS SELECT DISTINCT * FROM (SELECT unnest([" + strings.Join(texts, ", ") +
+		"], recursive := true) FROM read_json_auto(" + path + ", records = true, columns = {" + strings.Join(types, ", ") + "}))"); err != nil {
+		return nil, false, false
+	}
+	if err := eng.QueryRow(fmt.Sprintf(`SELECT count(DISTINCT c) = %d, coalesce(bool_or(regexp_matches(v, '^\s*\d\d?-')), false)
+		FROM temp._waddler_dates WHERE v IS NOT NULL`, len(names)), &ok, &dashes); err != nil || !ok || !dashes {
 		return nil, dashes, err == nil && ok
 	}
 	for _, format := range formats {
-		var odd []string
-		for _, name := range names { // %Y reads 24 as the year 24
-			c := sqlutil.QuoteIdent(name)
-			odd = append(odd, c+" IS NOT NULL AND coalesce(year(try_strptime("+c+", "+sqlutil.QuoteLiteral(format)+")) < 100, true)")
+		parsed := "try_strptime(v, " + sqlutil.QuoteLiteral(format) + ")"
+		odd := parsed + " IS NULL"
+		if short { // %Y reads 24 as the year 24
+			odd = "coalesce(year(" + parsed + ") < 100, true)"
 		}
-		// It stops at the first value that does not fit. A second one would be slow to try.
-		n, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1" + texts + " WHERE " + strings.Join(odd, " OR ") + " LIMIT 1)")
+		n, err := eng.ScalarInt64("SELECT count(*) FROM (SELECT 1 FROM temp._waddler_dates WHERE v IS NOT NULL AND " + odd + " LIMIT 1)")
 		if err == nil && n == 0 {
 			fit = append(fit, format)
 		}
@@ -212,7 +215,7 @@ func fitTypes(eng *engine.Engine, args string, kind [2]string, columns []column,
 			return false
 		}
 		for i, c := range columns {
-			if types[i] != c.Type && !(more && strings.Contains(c.Type, "VARCHAR")) {
+			if types[i] != c.Type && (!more || strings.Contains(c.Type, kind[0]) || !strings.Contains(c.Type, "VARCHAR")) {
 				return false
 			}
 		}

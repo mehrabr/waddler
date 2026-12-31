@@ -420,8 +420,11 @@ Some of these pipelines ran before but lost rows without saying so.
   dates of the file, such as `2024-01-02` in one column and `01-13-2024` in another.
   Then the dates are read as before.
 - **JSON sources now accept the options `dateformat` and `timestampformat`.**
-- Files with only dates such as `2024-01-02`, or none, are read as before. A file
-  with texts such as `01-02-2024` takes longer, because DuckDB detects the types once
-  for each order: about three times as long with dates alone, and seven with times too.
-  So does a file with dates such as `2024-01-02` and part numbers such as `10-11-12`:
-  about five times as long. It is quicker if you state the format.
+- Files with only dates such as `2024-01-02`, or none, are read as before.
+- A file with texts such as `01-02-2024` is read once more, as text, to find the
+  format. That takes up to twice as long for a small file: about a second more for
+  30 MB. With dates inside an object or a list DuckDB detects the types again for
+  each format, which takes about three times as long.
+- Files over 32 MB with such dates are mostly faster than before: their types are
+  now written out, as for other large files. The run also fails now if such a file
+  changes during the transform.

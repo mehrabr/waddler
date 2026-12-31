@@ -1,6 +1,7 @@
 package source_test
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -32,16 +33,23 @@ func TestJSON_OneDateOrder(t *testing.T) {
 		"beside year first":       {`{"a":"2024-01-02","b":"01-13-2024"}`, "a,b: 2024-01-02,2024-01-13", mixed},
 		"years of 2 and 4":        {`{"d":"01-02-24"}` + "\n" + `{"d":"13-02-2024"}`, "d: 2001-02-24 / 2024-02-13", mixed},
 
-		"year first":            {`{"d":"2024-01-02","t":"2024-01-02T03:04:05Z"}`, "d,t: 2024-01-02,2024-01-02 03:04:05", ""},
-		"text like a date":      {`{"d":"2024-01-02","part":"10-11-12"}` + "\n" + `{"d":"2024-01-03","part":"x"}`, "d,part: 2024-01-02,10-11-12 / 2024-01-03,x", ""},
-		"beside a part number":  {`{"d":"01-02-2024","part":"10-11-12"}` + "\n" + `{"d":"01-13-2024","part":"x"}`, "d,part: 2024-01-02,10-11-12 / 2024-01-13,x", ""},
-		"line break in it":      {`{"d":"01-02-2024\n"}` + "\n" + `{"d":"01-13-2024\n"}`, "d: 2024-01-02 / 2024-01-13", ""},
-		"only text like a date": {`{"part":"10-11-12"}` + "\n" + `{"part":"x"}`, "part: 10-11-12 / x", ""},
+		"year first":               {`{"d":"2024-01-02","t":"2024-01-02T03:04:05Z"}`, "d,t: 2024-01-02,2024-01-02 03:04:05", ""},
+		"text like a date":         {`{"d":"2024-01-02","part":"10-11-12"}` + "\n" + `{"d":"2024-01-03","part":"x"}`, "d,part: 2024-01-02,10-11-12 / 2024-01-03,x", ""},
+		"beside a part number":     {`{"d":"01-02-2024","part":"10-11-12"}` + "\n" + `{"d":"01-13-2024","part":"x"}`, "d,part: 2024-01-02,10-11-12 / 2024-01-13,x", ""},
+		"line break in it":         {`{"d":"01-02-2024\n"}` + "\n" + `{"d":"01-13-2024\n"}`, "d: 2024-01-02 / 2024-01-13", ""},
+		"time like text beside it": {`{"t":"2024-01-02 03:04:05","part":"10-11-12 10:00"}` + "\n" + `{"t":"2024-01-03 03:04:05","part":"x"}`, "t,part: 2024-01-02 03:04:05,10-11-12 10:00 / 2024-01-03 03:04:05,x", ""},
+		"placeholder year 1":       {`{"d":"05-02-2024"}` + "\n" + `{"d":"01-13-2024"}` + "\n" + `{"d":"01-01-0001"}`, "d: 2024-05-02 / 2024-01-13 / 0001-01-01", ""},
+		"only text like a date":    {`{"part":"10-11-12"}` + "\n" + `{"part":"x"}`, "part: 10-11-12 / x", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, logged := readWithLog(t, "in.json", c.content+"\n", nil)
-			if got != c.want || strings.Count(logged, "WARN") != min(1, len(c.warning)) || !strings.Contains(logged, c.warning) {
-				t.Errorf("got %q, want %q; log %q", got, c.want, logged)
+			for _, large := range []bool{false, true} { // a large file has the types written out
+				if large {
+					fixAllJSON(t)
+				}
+				got, logged := readWithLog(t, "in.json", c.content+"\n", nil)
+				if got != c.want || strings.Count(logged, "WARN") != min(1, len(c.warning)) || !strings.Contains(logged, c.warning) {
+					t.Errorf("large %v: got %q, want %q; log %q", large, got, c.want, logged)
+				}
 			}
 		})
 	}
@@ -54,6 +62,35 @@ func TestJSON_OneDateOrder(t *testing.T) {
 				t.Errorf("%s after %d bytes: %q", name, before, got[max(0, len(got)-40):])
 			}
 		}
+	}
+}
+
+// With the types written out DuckDB does not detect them again for the transform.
+func TestJSON_LargeFileWithDatesHasTypes(t *testing.T) {
+	for content, want := range map[string]bool{
+		`{"d":"01-13-2024"}`:                    true,
+		`{"d":"01-13-2024","e":"2024-01-02"}`:   false, // more than one format
+		`{"d":"01-13-2024","l":["01-13-2024"]}`: false,
+	} {
+		fixAllJSON(t)
+		eng := newEngine(t)
+		registerJSON(t, eng, "src", "in.json", content+"\n")
+		if got := viewHasTypes(t, eng); got != want {
+			t.Errorf("%s: the view has types: %v, want %v", content, got, want)
+		}
+	}
+}
+
+// A file can be replaced before the transform. Its dates must not get two orders then.
+func TestJSON_ReplacedFileKeepsOneDateOrder(t *testing.T) {
+	eng := newEngine(t)
+	path := registerJSON(t, eng, "src", "in.json", `{"d":"13-02-2024"}`+"\n"+`{"d":"05-02-2024"}`+"\n")
+	if err := os.WriteFile(path, []byte(`{"d":"05-02-2024"}`+"\n"+`{"d":"01-13-2024"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := eng.ScalarString("SELECT string_agg(d::VARCHAR, ' ') FROM src")
+	if err != nil || got != "05-02-2024 01-13-2024" {
+		t.Errorf("got %q, %v; want the text of the file", got, err)
 	}
 }
 
@@ -85,9 +122,10 @@ func TestJSON_StatedDateFormat(t *testing.T) {
 
 func TestJSON_SuggestedDateFormatsWork(t *testing.T) {
 	for content, want := range map[string][]string{
-		`{"d":"01-02-2024"}`:        {"2024-02-01", "2024-01-02"},
-		`{"d":"01-02-24"}`:          {"2001-02-24", "2024-02-01", "2024-01-02"},
-		`{"t":"01-02-24 03:04:05"}`: {"2001-02-24 03:04:05", "2024-02-01 03:04:05", "2024-01-02 03:04:05"},
+		`{"d":"01-02-2024"}`:                      {"2024-02-01", "2024-01-02"},
+		`{"d":"01-02-24"}`:                        {"2001-02-24", "2024-02-01", "2024-01-02"},
+		`{"t":"01-02-24 03:04:05"}`:               {"2001-02-24 03:04:05", "2024-02-01 03:04:05", "2024-01-02 03:04:05"},
+		`{"o":{"d":"13-02-24 03:04:05","x":"y"}}`: {"o: {'d': '2013-02-24 03:04:05', 'x': y}", "o: {'d': '2024-02-13 03:04:05', 'x': y}"}, // beside text
 	} {
 		_, logged := readWithLog(t, "in.json", content+"\n", nil)
 		found := suggestion.FindAllStringSubmatch(logged, -1)
