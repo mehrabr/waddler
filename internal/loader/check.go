@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/mehrabr/waddler/internal/config"
+	"github.com/mehrabr/waddler/internal/secret"
 )
 
 // Check finds some mistakes in out that make Write fail, so that they can be
@@ -17,7 +18,7 @@ import (
 // find a read-only folder.
 func Check(out config.Output) error {
 	if out.Type == "motherduck" {
-		if _, err := motherduckToken(out.Token); err != nil {
+		if _, err := secret.MotherDuckToken(out.Token); err != nil {
 			return fmt.Errorf("motherduck output: %w", err)
 		}
 		return nil
