@@ -9,7 +9,7 @@ import (
 
 	"github.com/mehrabr/waddler/internal/config"
 	"github.com/mehrabr/waddler/internal/engine"
-	"github.com/mehrabr/waddler/internal/secret"
+	"github.com/mehrabr/waddler/internal/motherduck"
 	"github.com/mehrabr/waddler/internal/sqlutil"
 )
 
@@ -101,19 +101,10 @@ func writeMotherDuck(eng *engine.Engine, out config.Output, resultSQL string) (s
 	if out.Table == "" {
 		return "", fmt.Errorf("motherduck output requires a 'table' field")
 	}
-	token, err := secret.MotherDuckToken(out.Token)
+	alias := "md_out_" + out.Table
+	dbName, err := motherduck.Attach(eng, out.Database, alias, out.Token)
 	if err != nil {
 		return "", fmt.Errorf("motherduck output: %w", err)
-	}
-	dbName := out.Database
-	if dbName == "" {
-		dbName = "my_db"
-	}
-	alias := "md_out_" + out.Table
-	conn := fmt.Sprintf("md:%s?motherduck_token=%s", dbName, token)
-	attachSQL := fmt.Sprintf("ATTACH %s AS %s", sqlutil.QuoteLiteral(conn), sqlutil.QuoteIdent(alias))
-	if err := eng.Exec(attachSQL); err != nil {
-		return "", fmt.Errorf("loader: attach motherduck (check token and database name): %w", err)
 	}
 
 	target := sqlutil.QuoteIdent(alias) + "." + sqlutil.QuoteIdent(out.Table)
