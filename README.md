@@ -92,7 +92,7 @@ misspelled key fails, so a check cannot be skipped by a typing mistake:
 | type | required fields | notes |
 |------|-----------------|-------|
 | `csv` | `path` | local CSV; optional `options`: `skip`, `comment`, `delim`, `dateformat`, `timestampformat` (see below) |
-| `json` | `path` | local JSON |
+| `json` | `path` | local JSON; optional `options`: `dateformat`, `timestampformat` (see below) |
 | `parquet` | `path` | local Parquet |
 | `postgres` | `dsn`, `table` | `dsn` may use `${VAR}`; optional `options.schema` (default `public`) |
 | `motherduck` | `table` | `MOTHERDUCK_TOKEN` env or `token: ${VAR}`; optional `database` (default `my_db`) |
@@ -155,8 +155,22 @@ sources:
 #### JSON files
 
 An empty file fails, and so does an array without its closing `]`. An empty
-array, `[]`, loads with no rows and one column named `json`. JSON and Parquet
-sources do not accept `options`. Column types come from the whole file.
+array, `[]`, loads with no rows and one column named `json`. Column types come from
+the whole file. Parquet sources do not accept `options`.
+
+- DuckDB finds dates such as `2024-01-02` and `01-02-2024` in JSON, also inside
+  objects and lists. `01/02/2024` stays text, unless you state the format.
+- State `dateformat` and `timestampformat` as for CSV. Each applies to all dates of
+  the file. Others stay text, also `2024-01-02`; write `x::DATE` in the transform.
+- Without them waddler uses the first format that fits all dates of the file: the
+  year first (two digits), then the day, then the month. So `01-02-2024` is 1
+  February, but 2 January if the file also has `01-13-2024`. Times with AM or PM
+  have the month first, and other times the day. The log has a warning with lines
+  to copy if more than one format fits.
+- **If no format fits all dates of a file, DuckDB chooses one for each value.** It can
+  read `01-02-2024` as 1 February and `01-13-2024` as 13 January in one column. The
+  log then has a warning. State one format, and convert the other dates in the
+  transform.
 
 #### Postgres
 

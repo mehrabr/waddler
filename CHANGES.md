@@ -406,3 +406,25 @@ Some of these pipelines ran before but lost rows without saying so.
   `SELECT` can still do. It can even change a Postgres source: `postgres_execute` can
   end the read-only transaction. waddler does not block that function, because its
   name can be hidden. Use a role that can only read.
+
+---
+
+# Dates such as 01-02-2024 in JSON files
+
+- **The dates of a JSON file now have one order of day, month and year**, and so do
+  the times. Before, DuckDB could read `01-02-2024` as 1 February and `01-13-2024`
+  as 13 January in one column, without an error. Now the first is 2 January. A
+  column where every date fits both orders also follows the other columns now, so
+  its dates can change.
+- waddler warns if more than one order fits, as for CSV. It also warns if none fits all
+  dates of the file, such as `2024-01-02` in one column and `01-13-2024` in another.
+  Then the dates are read as before.
+- **JSON sources now accept the options `dateformat` and `timestampformat`.**
+- Files with only dates such as `2024-01-02`, or none, are read as before.
+- A file with texts such as `01-02-2024` is read once more, as text, to find the
+  format. That takes up to twice as long for a small file: about a second more for
+  30 MB. With dates inside an object or a list DuckDB detects the types again for
+  each format, which takes about three times as long.
+- Files over 32 MB with such dates are mostly faster than before: their types are
+  now written out, as for other large files. The run also fails now if such a file
+  changes during the transform.

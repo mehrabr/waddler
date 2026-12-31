@@ -91,8 +91,10 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	// The path is quoted as a literal so spaces / quotes in the path are safe.
 	path := sqlutil.QuoteLiteral(escapeGlob(s.Path))
 	args := path
+	var found dashDates
+	var formats string // of dates in JSON
 	for key := range s.Options {
-		if s.Type != "csv" {
+		if s.Type != "csv" && (s.Type != "json" || key != "dateformat" && key != "timestampformat") {
 			return fmt.Errorf("option %q is not supported for %s", key, s.Type)
 		}
 	}
@@ -106,8 +108,10 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	case "csv":
 		args, err = checkCSV(eng, s.Path, path, s.Options)
 	case "json":
-		err = checkJSON(s.Path)
-		args += wholeFile
+		if found, err = checkJSON(s.Path); err == nil {
+			formats, err = statedFormats(eng, s.Options)
+		}
+		args += wholeFile + formats
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", s.Path, err)
@@ -116,8 +120,27 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 	if err := eng.CreateView(s.Name, view); err != nil {
 		return err
 	}
-	if large && !packedFile.MatchString(s.Path) && anyRowCount(eng, s.SQL) && endsLine(s.Path) {
-		fixed, err := fixJSONTypes(eng, s.Name, path)
+	// A JSON source listed after a Postgres one keeps its view: see viewColumns.
+	fix := large && !packedFile.MatchString(s.Path) && !strings.Contains(strings.ToLower(formats), "%z") && anyRowCount(eng, s.SQL) && endsLine(s.Path)
+	if fix {
+		attached, err := otherDatabases(eng)
+		if err != nil {
+			return err
+		}
+		fix = !attached
+	}
+	if !fix && len(found) == 0 && formats == "" {
+		return nil
+	}
+	columns, err := viewColumns(eng, s.Name)
+	if err != nil {
+		return err
+	}
+	dates := jsonDates(eng, s.Path, path, formats, columns, found, s.Options)
+	view = fmt.Sprintf("SELECT * FROM %s(%s%s)", fn, args, dates)
+	fixed := false
+	if fix {
+		fixed, err = fixJSONTypes(eng, s.Name, path, formats+dates, columns)
 		if err != nil {
 			return err
 		}
@@ -135,6 +158,9 @@ func registerFile(eng *engine.Engine, s config.Source, fn string) error {
 				return nil
 			})
 		}
+	}
+	if !fixed && dates != "" { // also if DuckDB reads this file the same: the next may differ
+		return eng.CreateView(s.Name, view)
 	}
 	return nil
 }

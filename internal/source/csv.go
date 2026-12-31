@@ -361,7 +361,7 @@ func warnDates(eng *engine.Engine, file, fixed string, found csvFormat, options 
 			}
 		}
 		if stated := options[kind[1]]; stated != "" && len(names) == 0 {
-			slog.Warn("no column was read with the format stated under options; check it against the file", "file", file, kind[1], stated)
+			warnUnused(file, kind[1], stated)
 		}
 		_, format, _ := strings.Cut(found.dates, ", "+kind[1]+" = '")
 		format, _, _ = strings.Cut(format, "'")
@@ -396,6 +396,14 @@ func warnDates(eng *engine.Engine, file, fixed string, found csvFormat, options 
 			guessed = append(guessed, others...)
 		}
 	}
+	warnGuessed(file, guessed)
+}
+
+func warnUnused(file, option, format string) {
+	slog.Warn("no column was read with the format stated under options; check it against the file", "file", file, option, format)
+}
+
+func warnGuessed(file string, guessed []any) {
 	if len(guessed) > 0 {
 		slog.Warn("the dates in this file fit more than one order of day, month and year, so the order is a guess that can change with the next file; state it under options",
 			append([]any{"file", file}, guessed...)...)
